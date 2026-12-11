@@ -2,6 +2,10 @@
 #include "Sync.h"
 #include "runtime/ee_scheduler.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <iostream>
+
 namespace ps2_syscalls
 {
     namespace
@@ -30,13 +34,38 @@ namespace ps2_syscalls
             ee.transferIfRequested(interruptSafe);
         }
 
+        bool semaTraceEnabled()
+        {
+            static const bool enabled = std::getenv("PS2X_SEMA_TRACE") != nullptr;
+            return enabled;
+        }
+
+        void traceSema(const char *op, int id, R5900Context *ctx)
+        {
+            if (!semaTraceEnabled() || id < 0 || id > 8)
+            {
+                return;
+            }
+            static std::atomic<uint32_t> traceCount{0u};
+            if (traceCount.fetch_add(1u, std::memory_order_relaxed) >= 20000u)
+            {
+                return;
+            }
+            std::cerr << "[sema] " << op << " id=" << id
+                      << " pc=0x" << std::hex << (ctx ? ctx->pc : 0u)
+                      << " ra=0x" << (ctx ? getRegU32(ctx, 31) : 0u)
+                      << std::dec << std::endl;
+        }
+
         void signalSemaphoreImpl(uint8_t *rdram,
                                  R5900Context *ctx,
                                  PS2Runtime *runtime,
                                  bool interruptSafe)
         {
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
-            const int result = ee.signalSemaphore(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
+            const int id = static_cast<int>(getRegU32(ctx, 4));
+            traceSema(interruptSafe ? "iSignal" : "Signal", id, ctx);
+            const int result = ee.signalSemaphore(id, interruptSafe);
             setReturnS32(ctx, result);
             ee.transferIfRequested(interruptSafe);
         }
@@ -78,12 +107,13 @@ namespace ps2_syscalls
 
         // ee_sema_t from ps2sdk. The IOP attr/option/init/max ordering is not
         // accepted by the EE runtime.
-        setReturnS32(ctx,
-                     scheduler(rdram, ctx, runtime)
-                         .createSemaphore(param->init_count,
-                                          param->max_count,
-                                          param->attr,
-                                          param->option));
+        const int createdId = scheduler(rdram, ctx, runtime)
+                                  .createSemaphore(param->init_count,
+                                                   param->max_count,
+                                                   param->attr,
+                                                   param->option);
+        traceSema("Create->id", createdId, ctx);
+        setReturnS32(ctx, createdId);
     }
 
     void DeleteSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -108,11 +138,13 @@ namespace ps2_syscalls
 
     void WaitSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        traceSema("Wait", static_cast<int>(getRegU32(ctx, 4)), ctx);
         scheduler(rdram, ctx, runtime).waitSemaphore(static_cast<int>(getRegU32(ctx, 4)));
     }
 
     void PollSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        traceSema("Poll", static_cast<int>(getRegU32(ctx, 4)), ctx);
         setReturnS32(ctx,
                      scheduler(rdram, ctx, runtime).pollSemaphore(static_cast<int>(getRegU32(ctx, 4))));
     }

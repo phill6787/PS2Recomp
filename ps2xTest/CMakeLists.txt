@@ -30,6 +30,7 @@ add_library(ps2_test_lib STATIC
     src/ps2_runtime_interrupt_tests.cpp
     src/ps2_memory_tests.cpp
     src/ps2_vu1_tests.cpp
+    src/ps2_vif1_replay_tests.cpp
     src/ps2_vu_tests.cpp
     src/ps2_gs_tests.cpp
     src/ps2_iop_tests.cpp
@@ -47,6 +48,12 @@ target_include_directories(ps2_test_lib PRIVATE
     ${CMAKE_SOURCE_DIR}/ps2xAnalyzer/include
     ${CMAKE_SOURCE_DIR}/ps2xRuntime/include
     ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib
+)
+
+# The VU0 macro test reads instructions.h as text. Give it an absolute path so
+# the suite passes regardless of the working directory it is launched from.
+target_compile_definitions(ps2_test_lib PRIVATE
+    PS2X_RECOMP_SOURCE_DIR="${CMAKE_SOURCE_DIR}/ps2xRecomp/include/ps2recomp"
 )
 
 target_link_libraries(ps2_test_lib PRIVATE
@@ -92,7 +99,9 @@ target_link_libraries(ps2x_tests PRIVATE
 if(MSVC)
     target_link_options(ps2x_tests PRIVATE "/STACK:8388608")
 elseif(MINGW)
-    target_link_options(ps2x_tests PRIVATE "--stack,8388608")
+    # MinGW-w64 GCC accepts "--stack", but the LLVM clang++ driver used here
+    # treats it as an unknown argument; pass it straight to the linker.
+    target_link_options(ps2x_tests PRIVATE "-Wl,--stack,8388608")
 endif()
 
 if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)

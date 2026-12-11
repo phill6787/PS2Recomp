@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -44,6 +46,18 @@ namespace ps2x::iop::detail
             constexpr uint32_t kMaxDescriptors = 32u;
             const uint32_t descriptorAddress = cpu.gpr[4];
             const uint32_t descriptorCount = cpu.gpr[5];
+            // PS2X_IOP_SIF=1 logs every IOP->EE SIF DMA, including rejected and
+            // zero-size descriptors, so a silent IOP side is visible.
+            static const bool sifTrace = []()
+            {
+                const char *value = std::getenv("PS2X_IOP_SIF");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            if (sifTrace)
+            {
+                std::fprintf(stderr, "[iop:sifsetdma] desc=0x%x count=%u pc=0x%x\n",
+                             descriptorAddress, descriptorCount, cpu.pc);
+            }
             if (descriptorAddress == 0u || descriptorCount == 0u || descriptorCount > kMaxDescriptors)
             {
                 setV0(0u);
@@ -73,6 +87,12 @@ namespace ps2x::iop::detail
                 const uint32_t source = descriptorWords[i * 4u + 0u];
                 const uint32_t destination = descriptorWords[i * 4u + 1u];
                 const int32_t signedSize = static_cast<int32_t>(descriptorWords[i * 4u + 2u]);
+                if (sifTrace)
+                {
+                    std::fprintf(stderr,
+                                 "[iop:sifsetdma]   desc[%u] src=0x%x dst=0x%x size=%d\n",
+                                 i, source, destination, signedSize);
+                }
                 if (signedSize <= 0)
                     continue;
 
@@ -111,6 +131,11 @@ namespace ps2x::iop::detail
                 }
             }
 
+            if (sifTrace)
+            {
+                std::fprintf(stderr, "[iop:sifsetdma]   done transfers=%u largest=0x%x\n",
+                             pendingCount, largestTransfer);
+            }
             const uint32_t dmaId = m_nextDmaId++;
             if (m_nextDmaId == 0u || m_nextDmaId > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
             {
@@ -222,6 +247,8 @@ namespace ps2x::iop::detail
             server.queue = m_memory.read32(stackPointer + 24u);
             server.priority = m_kernel.currentPriority();
             m_servers[server.sid] = server;
+            if (server.sid == 0x046D046Du)
+                m_host.log(LogLevel::Info, "[IOP] LGDEVW wheel RPC server registered (sid 0x046D046D)");
             if (server.serverData != 0u)
             {
                 m_memory.write32(server.serverData + 0x20u, server.sid);
@@ -295,9 +322,28 @@ namespace ps2x::iop::detail
         RpcResult result{};
         const auto serverIt = m_servers.find(request.sid);
         if (serverIt == m_servers.end() || serverIt->second.function == 0u)
+        {
+            static const bool missTrace = []()
+            {
+                const char *value = std::getenv("PS2X_RPC_TRACE");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            if (missTrace)
+                std::fprintf(stderr, "[iop:rpc] no server sid=0x%x rpc=%u\n",
+                             request.sid, request.function);
             return result;
+        }
 
         RpcServer &server = serverIt->second;
+        static const bool hitTrace = []()
+        {
+            const char *value = std::getenv("PS2X_RPC_TRACE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        if (hitTrace)
+            std::fprintf(stderr, "[iop:rpc] dispatch sid=0x%x rpc=%u fn=0x%x buf=0x%x send=%u\n",
+                         request.sid, request.function, server.function,
+                         server.buffer, request.send.size);
         if (request.send.size != 0u && server.buffer != 0u)
         {
             const uint32_t copySize = std::min<uint32_t>(request.send.size, IopMemory::RamSize - std::min(server.buffer, IopMemory::RamSize));

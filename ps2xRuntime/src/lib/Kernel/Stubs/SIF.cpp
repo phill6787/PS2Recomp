@@ -27,6 +27,16 @@ namespace ps2_stubs
         const uint32_t srcAddr = getRegU32(ctx, 7); // $a3
         const uint32_t dstAddr = readStackU32(rdram, ctx, 16);
         const uint32_t size = readStackU32(rdram, ctx, 20);
+        static const bool sendCmdTrace = []()
+        {
+            const char *value = std::getenv("PS2X_SIFCMD_TRACE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        if (sendCmdTrace)
+        {
+            std::fprintf(stderr, "[sifcmd:send] pc=0x%x src=0x%x dst=0x%x size=0x%x\n",
+                         ctx->pc, srcAddr, dstAddr, size);
+        }
         if (size != 0u && srcAddr != 0u && dstAddr != 0u)
         {
             std::vector<uint8_t> payload(size);

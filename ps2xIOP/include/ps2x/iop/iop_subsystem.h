@@ -29,6 +29,7 @@ namespace ps2x::iop
         // Returns the id of the physical IRX whose image contains the IOP address, or -1.
         [[nodiscard]] int32_t findModuleByAddress(uint32_t iopAddress) const noexcept;
         void runEeCycles(uint64_t eeCycles) noexcept;
+        [[nodiscard]] std::vector<IopThreadInfo> threadInfo() const;
 
         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;

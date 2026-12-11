@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 class GS;
 class PS2Memory;
@@ -177,13 +178,33 @@ private:
         bool valid = false;
     };
 
+    enum CommitGroup : uint8_t
+    {
+        CommitFlag = 0,
+        CommitFdiv,
+        CommitEfu,
+        CommitStore,
+        CommitVfWrite,
+        CommitViWrite,
+        CommitAccWrite,
+        CommitGroupCount
+    };
+
     struct XgkickPipeline
     {
-        static constexpr uint32_t kBufferSize = 0x10000u;
-        std::array<uint8_t, kBufferSize> packet{};
+        // One XGKICK often describes an entire frame (640x448 RGBA is ~1.1 MB), so the
+        // packet buffer grows on demand. kMaxBufferSize is a sanity cap, not a page size.
+        static constexpr uint32_t kInitialBufferSize = 0x10000u;
+        static constexpr uint32_t kMaxBufferSize = 8u * 1024u * 1024u;
+        // Completed tags are submitted to GIF during the kick once this much is buffered,
+        // so a multi-megabyte kick never has to be held in one piece.
+        static constexpr uint32_t kFlushThreshold = 512u * 1024u;
+        std::vector<uint8_t> packet{};
         uint32_t sourceAddress = 0;
         uint32_t totalBytes = 0;
         uint32_t copiedBytes = 0;
+        uint32_t sourceBytes = 0;
+        uint32_t tagCount = 0;
         uint32_t currentTagEnd = 0;
         uint32_t cycleCredit = 0;
         uint64_t issueCycle = 0;
@@ -227,6 +248,13 @@ private:
     uint64_t m_cycle = 0;
     uint64_t m_nextWriteSequence = 0;
     uint64_t m_efuResourceReady = 0;
+    // Earliest readyCycle per commit group: commitReadyPipelines() skips a group
+    // in O(1) while m_cycle is below its hint instead of scanning every slot.
+    std::array<uint64_t, CommitGroupCount> m_commitReady{};
+    // Upper bound on every readiness value calculatePairReadyCycle() can read
+    // (VF/VI/ACC ready arrays, FDIV/EFU entries, EFU resource). When m_cycle
+    // passes it the pair cannot stall, so the dependency scan is skipped.
+    uint64_t m_readyCeiling = 0;
     uint32_t m_workingClip = 0;
     uint32_t m_currentUpperInstruction = 0;
     int32_t m_viBranchBackupValue = 0;
@@ -250,7 +278,10 @@ private:
     static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
     static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
-    DecodedInstructionPair getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+    // Returns a pointer into the decode cache (or m_decodeScratch for the
+    // uncached path) so the run loop does not copy ~120 bytes per pair.
+    const DecodedInstructionPair *getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+    DecodedInstructionPair m_decodeScratch{};
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
 
     void execUpper(uint32_t instr);
@@ -261,8 +292,8 @@ private:
     void applyFmacDest(float *dst, float *result, uint8_t dest);
     void applyFmacDestAcc(float *result, uint8_t dest);
     void normalizeFmacResult(float *result, uint8_t dest, uint8_t laneFlags[4]);
-    bool calculateFmacExactResult(uint32_t component, long double &result) const;
-    uint8_t normalizeFmacExactResult(float &value, long double exactResult) const;
+    bool calculateFmacExactResult(uint32_t component, double &result) const;
+    uint8_t normalizeFmacExactResult(float &value, double exactResult) const;
     uint32_t calculateFmacProductSticky(uint8_t dest) const;
     void updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest, uint32_t extraSticky);
     void queueFsset(uint16_t immediate);
@@ -277,12 +308,14 @@ private:
     void startXgkick(uint32_t qwordAddress);
 
     void resetScheduler();
+    void noteCommitReady(uint8_t group, uint64_t readyCycle);
     void commitReadyPipelines();
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
     void progressXgkick();
     void finishXgkick();
+    void flushXgkickPartial();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);
     bool pipelinesPending() const;

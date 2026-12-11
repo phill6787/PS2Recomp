@@ -7,6 +7,7 @@
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2x_profile.h"
 #include "ps2_log.h"
 #include <atomic>
 #include <algorithm>
@@ -145,7 +146,7 @@ namespace
     {
     public:
         explicit GSStatTimer(uint32_t category)
-            : m_category(category), m_enabled(gsStatsEnabled())
+            : m_category(category), m_enabled(gsStatsEnabled() || ps2x::profile::enabled())
         {
             if (!m_enabled)
                 return;
@@ -159,7 +160,17 @@ namespace
                 return;
             const uint64_t elapsed = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - m_start).count());
-            gsStats().timeNs[m_category].fetch_add(elapsed - std::min(elapsed, t_nestedNs), std::memory_order_relaxed);
+            const uint64_t self = elapsed - std::min(elapsed, t_nestedNs);
+            if (gsStatsEnabled())
+                gsStats().timeNs[m_category].fetch_add(self, std::memory_order_relaxed);
+            // PS2X_PROFILE buckets the raster bands (which run on the worker
+            // threads) under GS draw. kTimeIdle is queue wait, not draw work.
+            if (ps2x::profile::enabled() &&
+                (m_category == kTimeTracked || m_category == kTimeUntracked ||
+                 m_category == kTimeSerialBatch || m_category == kTimeAlone || m_category == kTimeClut))
+            {
+                ps2x::profile::add(ps2x::profile::Category::GsDraw, self);
+            }
             t_nestedNs = m_outerNested + elapsed;
         }
 
@@ -324,6 +335,7 @@ namespace
     std::atomic<uint32_t> s_debugPixelCount{0};
     std::atomic<uint32_t> s_debugContext1PrimitiveCount{0};
     std::atomic<uint32_t> s_debugFbp150PixelCount{0};
+    std::atomic<uint64_t> s_primTypeHist[8]{};
 
     int wrapTextureCoordinate(int coordinate,
                               int textureSize,
@@ -678,6 +690,37 @@ namespace
             }
         }
         return count;
+    }
+
+    // Interlaced frame mode (SMODE2 INT=1, FFMD=1) scans a single field out of the 448-line frame
+    // buffer per VBlank, so the read rectangle is half the display height. Field mode (FFMD=0)
+    // reads the whole buffer and is left untouched. Matches the reference display layout rule
+    // "FFMD = 1 on an interlaced signal reads one field".
+    uint32_t presentationReadHeight(const GSSmode2State &smode2, uint32_t displayHeight)
+    {
+        if (smode2.interlaced && smode2.frameMode)
+            return std::max<uint32_t>(1u, (displayHeight + 1u) >> 1u);
+        return displayHeight;
+    }
+
+    // Reconstructs the full display height from a half-height field by repeating its lines
+    // (frame mode scan-out; the two fields of the buffer carry the same image for this game).
+    void expandFieldRowsToDisplay(std::vector<uint8_t> &pixels, uint32_t width, uint32_t readHeight,
+                                  uint32_t displayHeight)
+    {
+        const size_t required = static_cast<size_t>(kHostFrameWidth) * displayHeight * 4u;
+        if (readHeight == 0u || readHeight >= displayHeight || pixels.size() < required)
+            return;
+        // Walk bottom-up so the source row of each step is never one already overwritten.
+        for (uint32_t y = displayHeight; y-- > 0u;)
+        {
+            const uint32_t source = std::min(readHeight - 1u, (y * readHeight) / displayHeight);
+            if (source == y)
+                continue;
+            std::memcpy(pixels.data() + static_cast<size_t>(y) * kHostFrameWidth * 4u,
+                        pixels.data() + static_cast<size_t>(source) * kHostFrameWidth * 4u,
+                        static_cast<size_t>(width) * 4u);
+        }
     }
 }
 
@@ -2151,6 +2194,34 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *
 {
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
+
+    // Prim-type histogram: the [gs:prim] trace only covers the first 64 draws
+    // (boot UI), so mid-game scenes are invisible. Print cumulative counts of
+    // each GS prim type every 16384 draws to see whether 3D triangle traffic
+    // (types 3/4/5) is reaching the rasterizer at all.
+    {
+        const uint32_t typeIndex = static_cast<uint32_t>(state.prim.type) & 7u;
+        const uint64_t typeTotal =
+            s_primTypeHist[typeIndex].fetch_add(1u, std::memory_order_relaxed) + 1u;
+        uint64_t grandTotal = 0u;
+        for (uint32_t t = 0u; t < 8u; ++t)
+            grandTotal += s_primTypeHist[t].load(std::memory_order_relaxed);
+        if ((grandTotal & 0x3FFFu) == 0u)
+        {
+            char line[256] = {};
+            uint32_t pos = 0u;
+            pos += std::snprintf(line + pos, sizeof(line) - pos, "[gs:primhist]");
+            for (uint32_t t = 0u; t < 8u; ++t)
+                pos += std::snprintf(line + pos, sizeof(line) - pos, " t%u=%llu",
+                                     t, static_cast<unsigned long long>(
+                                            s_primTypeHist[t].load(std::memory_order_relaxed)));
+            pos += std::snprintf(line + pos, sizeof(line) - pos, " lastType=%u vtx=%u",
+                                 typeIndex, static_cast<uint32_t>(batch.vertexCount));
+            std::fprintf(stderr, "%s\n", line);
+        }
+        (void)typeTotal;
+    }
+
     PS2_IF_AGRESSIVE_LOGS({
         const uint32_t primitiveIndex = s_debugPrimitiveCount.fetch_add(1u, std::memory_order_relaxed);
         if (primitiveIndex < 64u)
@@ -3176,26 +3247,43 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
     const GSVertex &v1 = batch.vertices[1];
     const auto &ctx = state.context;
 
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
 
-    int x0 = static_cast<int>(v0.x) - ofx;
-    int y0 = static_cast<int>(v0.y) - ofy;
-    int x1 = static_cast<int>(v1.x) - ofx;
-    int y1 = static_cast<int>(v1.y) - ofy;
+    float fx0 = v0.x - ofx;
+    float fy0 = v0.y - ofy;
+    float fx1 = v1.x - ofx;
+    float fy1 = v1.y - ofy;
+
+    if (fx0 > fx1)
+        std::swap(fx0, fx1);
+    if (fy0 > fy1)
+        std::swap(fy0, fy1);
+
+    // The GS samples a pixel at its integer coordinate and a sprite covers the pixels in
+    // [x0, x1): the left edge is inclusive and the right edge is exclusive. Rounding the right
+    // edge up (rather than truncating it) keeps the last column of a quad that ends on a
+    // fraction, such as the 63.5-wide tiles the game blits the display with, instead of
+    // leaving a blank column at every 64-pixel page boundary.
+    int x0 = static_cast<int>(std::ceil(fx0));
+    int y0 = static_cast<int>(std::ceil(fy0));
+    int x1 = static_cast<int>(std::ceil(fx1)) - 1;
+    int y1 = static_cast<int>(std::ceil(fy1)) - 1;
     u32 z1 = static_cast<u32>(v1.z);
 
-    if (x0 > x1)
-        std::swap(x0, x1);
-    if (y0 > y1)
-        std::swap(y0, y1);
+    // A degenerate sprite (both vertices equal, or falling inside one pixel) still renders that
+    // single pixel, as the tests expect.
+    if (x1 < x0)
+        x1 = x0;
+    if (y1 < y0)
+        y1 = y0;
 
     const int unclippedX0 = x0;
     const int unclippedY0 = y0;
-    const int spanX = std::max(1, x1 - x0);
-    const int spanY = std::max(1, y1 - y0);
-    const int unclippedX1 = unclippedX0 + spanX - 1;
-    const int unclippedY1 = unclippedY0 + spanY - 1;
+    const int unclippedX1 = x1;
+    const int unclippedY1 = y1;
+    const int spanX = x1 - x0 + 1;
+    const int spanY = y1 - y0 + 1;
 
     // If the sprite rectangle is fully outside scissor, nothing should render.
     if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
@@ -4238,10 +4326,10 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     PresentationFrame result{};
     const GSPmodeState pmode = decodePmode(request.pmode);
     const GSSmode2State smode2 = decodeSMode2(request.smode2);
-    // In interlaced field mode (SMODE2 INT=1, FFMD=0) each field reads alternate lines of the same
-    // full-height buffer and a TV shows both, so the host presents the whole buffer instead of
-    // line-doubling one field, which halved the vertical resolution.
-    (void)smode2;
+    // Interlaced field mode (SMODE2 INT=1, FFMD=0) reads alternate lines of one full-height buffer
+    // and a TV shows both, so the host presents the whole buffer. Interlaced frame mode (INT=1,
+    // FFMD=1) scans a single half-height field per VBlank; the host reads that field and rebuilds
+    // the full frame by repeating its lines, otherwise the display repeats vertically.
     const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
     const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
     const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
@@ -4249,6 +4337,19 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
     decodeDisplaySize(request.display1, width1, height1);
     decodeDisplaySize(request.display2, width2, height2);
+    const uint32_t readHeight1 = presentationReadHeight(smode2, height1);
+    const uint32_t readHeight2 = presentationReadHeight(smode2, height2);
+    static uint64_t s_lastLoggedSmode2 = ~0ull;
+    if (request.smode2 != s_lastLoggedSmode2)
+    {
+        s_lastLoggedSmode2 = request.smode2;
+        RUNTIME_LOG("[present:mode] smode2=0x" << std::hex << request.smode2 << std::dec
+                                               << " interlaced=" << (smode2.interlaced ? 1 : 0)
+                                               << " ffmd=" << (smode2.frameMode ? 1 : 0)
+                                               << " display=" << width1 << "x" << height1
+                                               << " read=" << width1 << "x" << readHeight1
+                                               << " output=" << width1 << "x" << height1 << std::endl);
+    }
     const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
     const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2);
     if (!valid1 && !valid2)
@@ -4258,6 +4359,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                           const GSDisplayReadOrigin &origin,
                           uint32_t width,
                           uint32_t height,
+                          uint32_t readHeight,
                           bool allowPreferred,
                           bool preserveAlpha,
                           GSFrameReg &selected,
@@ -4269,13 +4371,14 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         usedPreferred = false;
         if (allowPreferred && request.hasPreferredSource && request.preferredDestFbp == displayFrame.fbp &&
             (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFrame.fbp) &&
-            CopyFrameToHostRgba(request.preferredSource, width, height, pixels, preserveAlpha, true, false, 0u, 0u))
+            CopyFrameToHostRgba(request.preferredSource, width, readHeight, pixels, preserveAlpha, true, false, 0u, 0u))
         {
             selected = request.preferredSource;
             usedPreferred = true;
         }
-        if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, true, origin.x, origin.y))
+        if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, readHeight, pixels, preserveAlpha, true, true, origin.x, origin.y))
             return false;
+        expandFieldRowsToDisplay(pixels, width, readHeight, height);
 
         if (!usedPreferred && displayFrame.fbp == 0u && countNonBlackPixels(pixels, width, height) == 0u)
         {
@@ -4284,8 +4387,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                 if (candidate.fbp == selected.fbp && candidate.fbw == selected.fbw && candidate.psm == selected.psm)
                     continue;
                 std::vector<uint8_t> candidatePixels;
-                if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
+                if (!CopyFrameToHostRgba(candidate, width, readHeight, candidatePixels, preserveAlpha, true, true, 0u, 0u))
                     continue;
+                expandFieldRowsToDisplay(candidatePixels, width, readHeight, height);
                 if (countNonBlackPixels(candidatePixels, width, height) == 0u)
                     continue;
                 selected = candidate;
@@ -4301,8 +4405,8 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         GSFrameReg selected1{}, selected2{};
         std::vector<uint8_t> crt1, crt2;
         bool preferred1 = false, preferred2 = false;
-        if (copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1) &&
-            copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2))
+        if (copySource(displayFrame1, origin1, width1, height1, readHeight1, false, true, selected1, crt1, preferred1) &&
+            copySource(displayFrame2, origin2, width2, height2, readHeight2, false, true, selected2, crt2, preferred2))
         {
             result.width = std::max(width1, width2);
             result.height = std::max(height1, height2);
@@ -4344,8 +4448,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     const GSDisplayReadOrigin &origin = valid1 ? origin1 : origin2;
     result.width = valid1 ? width1 : width2;
     result.height = valid1 ? height1 : height2;
+    const uint32_t readHeight = valid1 ? readHeight1 : readHeight2;
     GSFrameReg selected = displayFrame;
-    if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
+    if (!copySource(displayFrame, origin, result.width, result.height, readHeight, true, false, selected, result.pixels, result.usedPreferred))
         return {};
     normalizePresentationAlpha(result.pixels, result.width, result.height);
     result.displayFbp = displayFrame.fbp;

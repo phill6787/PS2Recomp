@@ -1,11 +1,14 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_null_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2x_profile.h"
 #include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <sstream>
@@ -102,11 +105,21 @@ namespace
     std::atomic<uint32_t> s_debugTexaWriteCount{0};
     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+    std::unique_ptr<GSRasterBackend> makeGsBackend()
+    {
+        // Native-pipeline pivot: default to the no-op backend (GIF stream is
+        // still parsed and can be dumped via PS2X_GIF_DUMP). Set
+        // PS2X_GS_BACKEND=cpu to restore software rasterization.
+        const char *backend = std::getenv("PS2X_GS_BACKEND");
+        if (backend && std::strcmp(backend, "cpu") == 0)
+            return std::make_unique<GSCpuBackend>();
+        return std::make_unique<GSNullBackend>();
+    }
 }
 
 
 GS::GS()
-    : m_backend(std::make_unique<GSCpuBackend>())
+    : m_backend(makeGsBackend())
 {
     reset();
 }
@@ -117,7 +130,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
     if (!m_backend)
-        m_backend = std::make_unique<GSCpuBackend>();
+        m_backend = makeGsBackend();
     m_backend->Initialize(vram, vramSize);
     reset();
 }
@@ -638,8 +651,84 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     return true;
 }
 
+std::vector<GS::FramebufferDump> GS::captureFramebufferDumps(uint32_t width, uint32_t height)
+{
+    std::vector<FramebufferDump> dumps;
+    if (width == 0u || height == 0u)
+        return dumps;
+
+    std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (!m_backend)
+        return dumps;
+
+    auto decodeInto = [&](const GSFrameReg &frame)
+    {
+        for (const FramebufferDump &existing : dumps)
+        {
+            if (existing.fbp == frame.fbp && existing.fbw == frame.fbw && existing.psm == frame.psm)
+                return;
+        }
+        FramebufferDump dump{};
+        dump.fbp = frame.fbp;
+        dump.fbw = frame.fbw ? frame.fbw : (kHostFrameWidth / 64u);
+        dump.psm = frame.psm;
+        dump.rgba.assign(static_cast<size_t>(width) * height * 4u, 0u);
+        const uint32_t base = frame.fbp << 5u;
+        for (uint32_t y = 0; y < height; ++y)
+        {
+            uint8_t *dst = dump.rgba.data() + static_cast<size_t>(y) * width * 4u;
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const uint32_t color = m_backend->ReadVram(frame.psm, base, dump.fbw, x, y);
+                if (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S)
+                {
+                    const uint32_t r = color & 31u;
+                    const uint32_t g = (color >> 5u) & 31u;
+                    const uint32_t b = (color >> 10u) & 31u;
+                    dst[x * 4u] = static_cast<uint8_t>((r << 3u) | (r >> 2u));
+                    dst[x * 4u + 1u] = static_cast<uint8_t>((g << 3u) | (g >> 2u));
+                    dst[x * 4u + 2u] = static_cast<uint8_t>((b << 3u) | (b >> 2u));
+                    dst[x * 4u + 3u] = 255u;
+                }
+                else
+                {
+                    dst[x * 4u] = static_cast<uint8_t>(color);
+                    dst[x * 4u + 1u] = static_cast<uint8_t>(color >> 8u);
+                    dst[x * 4u + 2u] = static_cast<uint8_t>(color >> 16u);
+                    dst[x * 4u + 3u] = (frame.psm == GS_PSM_CT24) ? 255u : static_cast<uint8_t>(color >> 24u);
+                }
+            }
+        }
+        dumps.push_back(std::move(dump));
+    };
+
+    for (const GSContext &context : m_ctx)
+        decodeInto(context.frame);
+    if (m_privRegs)
+    {
+        GSFrameReg display1{};
+        display1.fbp = static_cast<uint32_t>(m_privRegs->dispfb1 & 0x1FFu);
+        display1.fbw = static_cast<uint32_t>((m_privRegs->dispfb1 >> 9) & 0x3Fu);
+        display1.psm = static_cast<uint8_t>((m_privRegs->dispfb1 >> 15) & 0x1Fu);
+        if (display1.fbw != 0u)
+            decodeInto(display1);
+        GSFrameReg display2{};
+        display2.fbp = static_cast<uint32_t>(m_privRegs->dispfb2 & 0x1FFu);
+        display2.fbw = static_cast<uint32_t>((m_privRegs->dispfb2 >> 9) & 0x3Fu);
+        display2.psm = static_cast<uint8_t>((m_privRegs->dispfb2 >> 15) & 0x1Fu);
+        if (display2.fbw != 0u)
+            decodeInto(display2);
+    }
+    if (m_hasPreferredDisplaySource)
+        decodeInto(m_preferredDisplaySourceFrame);
+
+    return dumps;
+}
+
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2x::profile::Scope gifScope(ps2x::profile::Category::Gif);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
@@ -739,6 +828,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2x::profile::Scope gifScope(ps2x::profile::Category::Gif);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16u || !m_backend)
         return false;

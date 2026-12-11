@@ -531,11 +531,16 @@ namespace ps2_syscalls
         }
 
         scheduler.setupCurrentThread(initialStack, stackSize, getRegU32(ctx, 28));
-        if (stack != 0u && stackSize != 0u && stackSize < PS2_RAM_SIZE)
+        if (stack != 0u && stack != 0xFFFFFFFFu && stackSize != 0u && stackSize < PS2_RAM_SIZE)
         {
-            // crt0 often places the main stack in the top of RAM, where callback stacks are carved from.
-            const uint32_t stackBase = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE - stackSize : stack;
-            runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
+            // An explicit stack argument is the base of the reserved region and
+            // SP is set to its end, so [stack, stack + size) really is the
+            // thread stack. Automatic (-1) stacks are different: SP is returned
+            // at (PS2_RAM_SIZE - size) and the stack grows *down* from there,
+            // leaving the top of RDRAM free for async callback stacks. Excluding
+            // [SP, SP + size) would wipe out that entire callback area.
+            // (Enthusia: SetupThread(-1, 0x100000) followed by a 1 MB reserve.)
+            runtime->excludeAsyncCallbackStackRange(stack, stack + stackSize);
         }
         setReturnU32(ctx, sp);
     }

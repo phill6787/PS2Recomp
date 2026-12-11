@@ -308,6 +308,14 @@ public:
     void write64(uint32_t address, uint64_t value);
     void write128(uint32_t address, __m128i value);
 
+    // Diagnostic write watch: findRdramDword scans main RAM for a 32-bit value
+    // and returns physical offsets; watchRdramWrite logs every later store that
+    // covers a watched offset. Used by PS2X_FPWATCH to see who (re)writes a
+    // function-pointer slot.
+    std::vector<uint32_t> findRdramDword(uint32_t value) const;
+    void watchRdramWrite(uint32_t physAddress);
+    void clearRdramWriteWatch() { m_rdramWriteWatch.clear(); }
+
     // TLB handling
     uint32_t translateAddress(uint32_t virtualAddress);
     bool tlbRead(uint32_t index, uint32_t &vpn, uint32_t &pfn, uint32_t &mask, bool &valid) const;
@@ -443,9 +451,12 @@ public:
         std::vector<bool> modified; // Bitmap of modified 4-byte blocks
     };
     std::vector<CodeRegion> m_codeRegions;
+    std::vector<uint32_t> m_rdramWriteWatch;
+    mutable uint64_t m_rdramWriteWatchSeq = 0;
 
     bool isAddressInRegion(uint32_t address, const CodeRegion &region);
     void markModified(uint32_t address, uint32_t size);
+    void noteRdramWriteWatch(uint32_t physAddress, uint32_t size, uint64_t valueLo) const;
     void markVU0CodeModified() { m_vu0CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
     void markVU1CodeModified() { m_vu1CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
     bool isScratchpad(uint32_t address) const;

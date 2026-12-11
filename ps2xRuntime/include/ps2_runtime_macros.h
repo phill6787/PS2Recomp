@@ -311,6 +311,41 @@ inline float ps2_frsqrt(float a, float b)
     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
 }
 
+// Compares use the same value model as the arithmetic helpers. An exponent-255 operand such as 0xFFFFFFFF
+// (a common list terminator in game data) is a large finite value on the PS2 but NaN on the host, where a
+// raw == would never match an identical sentinel and a raw < or <= would always be false. The fast path
+// keeps the ordinary case a single host compare; only exponent-255 and exponent-0-with-mantissa operands
+// take the double path.
+PS2_FLOAT_NOINLINE inline bool ps2_fcmp_eq_slow(float a, float b)
+{
+    return ps2_to_double(a) == ps2_to_double(b);
+}
+
+PS2_FLOAT_NOINLINE inline bool ps2_fcmp_lt_slow(float a, float b)
+{
+    return ps2_to_double(a) < ps2_to_double(b);
+}
+
+PS2_FLOAT_NOINLINE inline bool ps2_fcmp_le_slow(float a, float b)
+{
+    return ps2_to_double(a) <= ps2_to_double(b);
+}
+
+inline bool ps2_fcmp_eq(float a, float b)
+{
+    return (!(ps2_fspecial(a) | ps2_fspecial(b))) ? (a == b) : ps2_fcmp_eq_slow(a, b);
+}
+
+inline bool ps2_fcmp_lt(float a, float b)
+{
+    return (!(ps2_fspecial(a) | ps2_fspecial(b))) ? (a < b) : ps2_fcmp_lt_slow(a, b);
+}
+
+inline bool ps2_fcmp_le(float a, float b)
+{
+    return (!(ps2_fspecial(a) | ps2_fspecial(b))) ? (a <= b) : ps2_fcmp_le_slow(a, b);
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -924,21 +959,23 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+// The PS2 has no NaN or Inf (exponent 255 is an ordinary exponent), so the unordered predicates are never
+// true and each ordered/unordered pair collapses to the ordered comparison. See ps2_fcmp_* above.
+#define FPU_C_UN_S(a, b) (0)
+#define FPU_C_EQ_S(a, b) ps2_fcmp_eq((float)(a), (float)(b))
+#define FPU_C_UEQ_S(a, b) ps2_fcmp_eq((float)(a), (float)(b))
+#define FPU_C_OLT_S(a, b) ps2_fcmp_lt((float)(a), (float)(b))
+#define FPU_C_ULT_S(a, b) ps2_fcmp_lt((float)(a), (float)(b))
+#define FPU_C_OLE_S(a, b) ps2_fcmp_le((float)(a), (float)(b))
+#define FPU_C_ULE_S(a, b) ps2_fcmp_le((float)(a), (float)(b))
 #define FPU_C_SF_S(a, b) (0)
-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_NGLE_S(a, b) (0)
+#define FPU_C_SEQ_S(a, b) ps2_fcmp_eq((float)(a), (float)(b))
+#define FPU_C_NGL_S(a, b) ps2_fcmp_eq((float)(a), (float)(b))
+#define FPU_C_LT_S(a, b) ps2_fcmp_lt((float)(a), (float)(b))
+#define FPU_C_NGE_S(a, b) ps2_fcmp_lt((float)(a), (float)(b))
+#define FPU_C_LE_S(a, b) ps2_fcmp_le((float)(a), (float)(b))
+#define FPU_C_NGT_S(a, b) ps2_fcmp_le((float)(a), (float)(b))
 
 // QFSRV: Quadword Funnel Shift Right Variable
 // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.

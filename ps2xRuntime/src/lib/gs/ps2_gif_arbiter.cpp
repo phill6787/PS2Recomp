@@ -1,4 +1,5 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
+#include "runtime/ps2_vif1_capture.h"
 #include <algorithm>
 #include <cstring>
 
@@ -31,6 +32,7 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     pkt.data.resize(sizeBytes);
     std::memcpy(pkt.data.data(), data, sizeBytes);
     m_queue.push_back(std::move(pkt));
+    ps2x_vif1_capture::recordGifSubmit(static_cast<int>(pathId), sizeBytes, m_queue.size());
 }
 
 void GifArbiter::drain()
@@ -57,7 +59,9 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
-            m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+            const uint32_t size = static_cast<uint32_t>(pkt.data.size());
+            m_processFn(pkt.data.data(), size);
+            ps2x_vif1_capture::recordGifComplete(static_cast<int>(pkt.pathId), size);
         }
     }
     m_queue.clear();

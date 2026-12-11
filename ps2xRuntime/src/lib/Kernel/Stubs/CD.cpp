@@ -3,6 +3,8 @@
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
 
+#include <atomic>
+
 namespace ps2_stubs
 {
     namespace
@@ -209,6 +211,18 @@ namespace ps2_stubs
         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
         const uint32_t a1 = getRegU32(ctx, 5); // usually sector count
         const uint32_t a2 = getRegU32(ctx, 6); // usually destination buffer
+
+        // Throttled read trace: confirms the game is loading data and from where.
+        {
+            static std::atomic<uint32_t> s_readLogCount{0u};
+            const uint32_t index = s_readLogCount.fetch_add(1u, std::memory_order_relaxed);
+            if (index < 12u || (index % 256u) == 0u)
+            {
+                std::fprintf(stderr,
+                             "[sceCdRead] #%u lbn=0x%x sectors=%u dest=0x%x pc=0x%x ra=0x%x\n",
+                             index, a0, a1, a2, ctx->pc, getRegU32(ctx, 31));
+            }
+        }
 
         struct CdReadArgs
         {
@@ -554,7 +568,9 @@ namespace ps2_stubs
                       << " iopBuffer=0x" << iopBuffer << std::dec << std::endl;
         }
         if (ok)
+        {
             g_cdStreamingLbn = lbn + sectors;
+        }
         setReturnS32(ctx, ok ? 1 : 0);
     }
 

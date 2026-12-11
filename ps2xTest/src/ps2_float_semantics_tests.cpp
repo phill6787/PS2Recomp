@@ -132,6 +132,30 @@ void register_ps2_float_semantics_tests()
             t.Equals(bitsOf(FPU_SQRT_S(twoPow128)), 0x5F800000u, "sqrt(2^128) should be 2^64");
         });
 
+        tc.Run("FPU compares use the PS2 value model, not host NaN", [](TestCase &t)
+        {
+            // 0xFFFFFFFF is the list terminator used by the game's record tables. On the PS2 it is a finite
+            // exponent-255 value, so it compares equal to itself; on the host it is NaN and == would fail.
+            const float sentinel = floatOf(kMinusMax);
+            t.IsTrue(FPU_C_EQ_S(sentinel, sentinel), "an exponent-255 sentinel should equal itself");
+            t.IsTrue(FPU_C_EQ_S(sentinel, floatOf(0xFFFFFFFFu)), "identical sentinel bit patterns should be equal");
+            t.IsTrue(!FPU_C_EQ_S(floatOf(kPlusMax), sentinel), "+max and -max should differ");
+            t.IsTrue(FPU_C_LT_S(sentinel, floatOf(kPlusMax)), "-max should be less than +max");
+            t.IsTrue(FPU_C_LE_S(sentinel, sentinel), "-max should be less than or equal to itself");
+            t.IsTrue(!FPU_C_UN_S(sentinel, sentinel), "there is no unordered result: exponent 255 is ordered");
+            t.IsTrue(!FPU_C_NGLE_S(sentinel, sentinel), "there is no unordered result: exponent 255 is ordered");
+
+            // Exponent 0 with a non-zero mantissa is zero on the PS2, so it equals zero and -0 equals +0.
+            t.IsTrue(FPU_C_EQ_S(floatOf(0x00000001u), 0.0f), "an exponent-0 value should equal zero");
+            t.IsTrue(FPU_C_EQ_S(floatOf(0x80000000u), 0.0f), "-0 should equal +0");
+
+            // Ordinary values keep the host behaviour.
+            t.IsTrue(FPU_C_EQ_S(1.5f, 1.5f), "ordinary equal values should be equal");
+            t.IsTrue(FPU_C_LT_S(1.0f, 2.0f), "ordinary ordering should be unchanged");
+            t.IsTrue(FPU_C_LE_S(2.0f, 2.0f), "ordinary <= should be unchanged");
+            t.IsTrue(!FPU_C_EQ_S(1.0f, 2.0f), "ordinary unequal values should differ");
+        });
+
         tc.Run("FPU results saturate at 0x7FFFFFFF and flush below 2^-126", [](TestCase &t)
         {
             const float maxf = floatOf(kPlusMax);

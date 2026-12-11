@@ -1,10 +1,12 @@
 #pragma once
 
 #include "iop_cpu.h"
+#include "ps2x/iop/iop_types.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <vector>
 
 namespace ps2x::iop::detail
 {
@@ -58,6 +60,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
         [[nodiscard]] bool dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu);
         [[nodiscard]] bool dispatchEventImport(uint16_t ordinal, IopCpuState &cpu);
+        // thfpool: fixed-size block pools used by modules such as LGDEVW.IRX.
+        [[nodiscard]] bool dispatchFixedPoolImport(uint16_t ordinal, IopCpuState &cpu);
 
         [[nodiscard]] int createInternalEventFlag(uint32_t attr, uint32_t option, uint32_t bits);
         [[nodiscard]] bool setInternalEventFlag(int id, uint32_t bits);
@@ -72,6 +76,7 @@ namespace ps2x::iop::detail
         void terminateThreadsInRange(uint32_t base, uint32_t size);
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+        [[nodiscard]] std::vector<IopThreadInfo> threadInfo() const;
         [[nodiscard]] bool inThread() const noexcept { return m_currentThread != nullptr; }
         // Priority of the thread now running, or -1 outside any thread.
         [[nodiscard]] int currentPriority() const noexcept
@@ -106,6 +111,14 @@ namespace ps2x::iop::detail
             uint32_t option = 0;
         };
 
+        struct FixedPool
+        {
+            uint32_t base = 0;
+            uint32_t blockSize = 0;
+            uint32_t blockCount = 0;
+            std::vector<uint32_t> freeBlocks;
+        };
+
         [[nodiscard]] bool referThreadStatus(int id, uint32_t outputAddress);
         void wakeOneSemaphore(int id);
         [[nodiscard]] static bool eventSatisfied(const EventFlag &event, uint32_t bits, uint32_t mode);
@@ -117,9 +130,11 @@ namespace ps2x::iop::detail
         bool m_maybeDeadThreads = false;
         std::map<int, Semaphore> m_semaphores;
         std::map<int, EventFlag> m_eventFlags;
+        std::map<uint32_t, FixedPool> m_fixedPools;
         uint32_t m_nextThreadId = 1;
         uint32_t m_nextSemaphoreId = 1;
         uint32_t m_nextEventFlagId = 1;
+        uint32_t m_nextFixedPoolHandle = 1;
         IopThread *m_currentThread = nullptr;
     };
 }

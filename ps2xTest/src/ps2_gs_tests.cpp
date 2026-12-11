@@ -2035,6 +2035,65 @@ void register_ps2_gs_tests()
             t.Equals(pixelAtRow(3u), kLine3, "row 3 should come from buffer line 3");
         });
 
+        tc.Run("interlaced frame mode reconstructs the frame from one field", [](TestCase &t)
+        {
+            // SMODE2 INT=1 FFMD=1 scans a single half-height field per VBlank, so the buffer's second
+            // half is never part of this field and reading all 448 lines repeated the picture. The
+            // host reads one field and repeats its lines to the full display height instead.
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x0001ull;
+            regs.smode2 = 0x0003ull; // interlaced, frame mode
+            regs.dispfb1 =
+                0ull |
+                (10ull << 9) |
+                (static_cast<uint64_t>(GS_PSM_CT32) << 15);
+            regs.display1 =
+                (639ull << 32) |
+                (447ull << 44);
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+
+            constexpr uint32_t kLine0 = 0x000000FFu;
+            constexpr uint32_t kLine1 = 0x0000FF00u;
+            constexpr uint32_t kLine2 = 0x00FF0000u;
+            constexpr uint32_t kSecondHalf = 0x00FFFFFFu;
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 0u, kLine0);
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 1u, kLine1);
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 2u, kLine2);
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 223u, kLine2);
+            // Lines 224..447 used to be presented as a second, repeated picture.
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 224u, kSecondHalf);
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 447u, kSecondHalf);
+
+            gs.latchHostPresentationFrame();
+
+            std::vector<uint8_t> latchedFrame;
+            uint32_t latchedWidth = 0u;
+            uint32_t latchedHeight = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(latchedFrame, latchedWidth, latchedHeight),
+                     "interlaced frame presentation should produce a host frame");
+            t.Equals(latchedWidth, 640u, "frame mode should preserve display width");
+            t.Equals(latchedHeight, 448u, "frame mode should reconstruct the full display height");
+
+            auto pixelAtRow = [&](uint32_t row) -> uint32_t
+            {
+                const size_t off = static_cast<size_t>(row) * 640u * 4u;
+                return static_cast<uint32_t>(latchedFrame[off + 0u]) |
+                       (static_cast<uint32_t>(latchedFrame[off + 1u]) << 8) |
+                       (static_cast<uint32_t>(latchedFrame[off + 2u]) << 16);
+            };
+
+            t.Equals(pixelAtRow(0u), kLine0, "row 0 should come from field line 0");
+            t.Equals(pixelAtRow(1u), kLine0, "row 1 should repeat field line 0");
+            t.Equals(pixelAtRow(2u), kLine1, "row 2 should come from field line 1");
+            t.Equals(pixelAtRow(3u), kLine1, "row 3 should repeat field line 1");
+            t.Equals(pixelAtRow(4u), kLine2, "row 4 should come from field line 2");
+            t.Equals(pixelAtRow(446u), kLine2, "row 446 should come from field line 223");
+            t.Equals(pixelAtRow(447u), kLine2, "row 447 should repeat field line 223");
+        });
+
         tc.Run("GIF PACKED A+D writes DISPFB1 and DISPLAY1 privileged registers", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

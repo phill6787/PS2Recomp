@@ -4,6 +4,9 @@
 #include "../core/iop_memory.h"
 #include "../services/iop_rpc.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace ps2x::iop::detail
 {
     IopIntrman::IopIntrman(IopMemory &memory) noexcept
@@ -28,6 +31,16 @@ namespace ps2x::iop::detail
             cpu.gpr[2] = value;
         };
 
+        const auto irqTrace = []()
+        {
+            static const bool enabled = []()
+            {
+                const char *value = std::getenv("PS2X_IOP_IRQTRACE");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            return enabled;
+        };
+
         switch (ordinal)
         {
         case 3:
@@ -35,6 +48,9 @@ namespace ps2x::iop::detail
             return true;
         case 4: // RegisterIntrHandler
             m_handlers[static_cast<int>(a0)] = {a2, a3, cpu.gpr[28]};
+            if (irqTrace())
+                std::fprintf(stderr, "[iop:irq] RegisterIntrHandler irq=%u fn=0x%x arg=0x%x pc=0x%x\n",
+                             a0, a2, a3, cpu.pc);
             setV0(0u);
             return true;
         case 5: // ReleaseIntrHandler
@@ -45,6 +61,8 @@ namespace ps2x::iop::detail
             m_enabled[static_cast<int>(a0)] = true;
             if (a0 < 32u)
                 m_memory.setInterruptMask(m_memory.interruptMask() | (1u << a0));
+            if (irqTrace())
+                std::fprintf(stderr, "[iop:irq] EnableIntr irq=%u pc=0x%x\n", a0, cpu.pc);
             setV0(0u);
             return true;
         case 7: // DisableIntr
@@ -100,6 +118,14 @@ namespace ps2x::iop::detail
         const auto handler = m_handlers.find(irq);
         if (handler == m_handlers.end() || handler->second.function == 0u)
             return false;
+
+        static const bool irqDispatchTrace = []()
+        {
+            const char *value = std::getenv("PS2X_IOP_IRQTRACE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        if (irqDispatchTrace)
+            std::fprintf(stderr, "[iop:irq] dispatch irq=%d fn=0x%x\n", irq, handler->second.function);
 
         (void)executor.executeGuestFunctionWithBudget(handler->second.function,
                                                       handler->second.argument,

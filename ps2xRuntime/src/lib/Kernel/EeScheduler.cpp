@@ -2,9 +2,13 @@
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ps2x_profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -54,6 +58,52 @@ namespace
     constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+
+    // PS2X_PC_WATCH="0x2ba0b0,0x2bc6a8" logs every guest-function dispatch into
+    // those PCs with the caller's ra and thread id. Used to find who invokes a
+    // function that is only reachable through the recompiled function table.
+    const std::vector<uint32_t> &pcWatchList()
+    {
+        static const std::vector<uint32_t> pcs = []()
+        {
+            std::vector<uint32_t> out;
+            const char *value = std::getenv("PS2X_PC_WATCH");
+            if (value == nullptr)
+            {
+                return out;
+            }
+            const char *p = value;
+            while (*p != '\0')
+            {
+                char *end = nullptr;
+                const unsigned long v = std::strtoul(p, &end, 0);
+                if (end == p)
+                {
+                    break;
+                }
+                out.push_back(static_cast<uint32_t>(v));
+                if (*end != ',')
+                {
+                    break;
+                }
+                p = end + 1;
+            }
+            return out;
+        }();
+        return pcs;
+    }
+
+    // PS2X_IRQ_TRACE=1 logs IRQ handler registration and every dispatch with the
+    // number of handlers registered for the cause vs. actually queued.
+    bool irqTraceEnabled()
+    {
+        static const bool enabled = []()
+        {
+            const char *value = std::getenv("PS2X_IRQ_TRACE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        return enabled;
+    }
 
     template <typename Map>
     int allocatePositiveId(int &nextId, const Map &objects)
@@ -292,6 +342,27 @@ void EeScheduler::run()
             }
             continue;
         }
+        {
+            static uint64_t pcWatchHits = 0u;
+            for (const uint32_t watched : pcWatchList())
+            {
+                if (watched == context.pc)
+                {
+                    const uint64_t hit = ++pcWatchHits;
+                    if (hit <= 512u || (hit % 4096u) == 0u)
+                    {
+                        std::cerr << "[pcwatch] pc=0x" << std::hex << context.pc
+                                  << " ra=0x" << getRegU32(&context, 31)
+                                  << " sp=0x" << getRegU32(&context, 29)
+                                  << " thread=" << (running != nullptr ? running->id : 0)
+                                  << " a0=0x" << getRegU32(&context, 4)
+                                  << " a1=0x" << getRegU32(&context, 5)
+                                  << std::dec << std::endl;
+                    }
+                    break;
+                }
+            }
+        }
         PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
 
         if (checkpointDue(kGuestDispatchCycles))
@@ -299,11 +370,16 @@ void EeScheduler::run()
             continue;
         }
 
+        const uint32_t entryPc = context.pc;
+
         try
         {
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
-            function(m_rdram, &context, &m_runtime);
+            {
+                ps2x::profile::Scope eeScope(ps2x::profile::Category::Ee);
+                function(m_rdram, &context, &m_runtime);
+            }
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -318,6 +394,27 @@ void EeScheduler::run()
             m_running.store(false, std::memory_order_release);
             publishSnapshot();
             throw;
+        }
+
+        if (context.pc == entryPc && m_runtime.isBoundStub(entryPc))
+        {
+            // Runtime-bound stubs (replaceFunction/bindAddressHandler) leave
+            // the PC untouched. They are normally called through
+            // PS2Runtime::dispatchGuestBranch, which applies the call's return
+            // address. When such a stub is reached with a tail jump (j/jr),
+            // dispatch only sets the PC and lets the scheduler invoke it, so
+            // nothing advances the PC afterwards and this loop would call the
+            // same stub forever. Apply the guest return address here.
+            //
+            // Scope this strictly to bound stubs: a real recompiled guest
+            // function can legitimately leave the PC unchanged at a safe point
+            // (e.g. a busy-wait loop returning from eeCheckpointDue), and
+            // rewriting its PC to $ra would misroute it.
+            const uint32_t returnPc = getRegU32(&context, 31);
+            if (returnPc != entryPc)
+            {
+                context.pc = returnPc;
+            }
         }
 
         processPendingEvents();
@@ -426,6 +523,43 @@ void EeScheduler::flushIopCycles() noexcept
     const uint64_t pending = m_iopPendingEeCycles;
     m_iopPendingEeCycles = 0u;
     m_runtime.advanceIopEeCycles(pending);
+
+    // PS2X_IOP_PULSE=1 prints the IOP instruction/cycle counters every ~100 ms
+    // so it is visible whether the IOP keeps working or goes idle during an EE
+    // stall (e.g. after the last semaphore signal).
+    static const bool pulseEnabled = []()
+    {
+        const char *value = std::getenv("PS2X_IOP_PULSE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (pulseEnabled)
+    {
+        static std::chrono::steady_clock::time_point lastPulse{};
+        const auto now = std::chrono::steady_clock::now();
+        if (lastPulse == std::chrono::steady_clock::time_point{} ||
+            now - lastPulse >= std::chrono::milliseconds(100))
+        {
+            lastPulse = now;
+            try
+            {
+                const auto snap = m_runtime.iopDebugSnapshot();
+                static uint64_t lastInsn = 0u;
+                static uint64_t lastCyc = 0u;
+                std::fprintf(stderr,
+                             "[ioppulse] insn=%llu (+%llu) cyc=%llu (+%llu) thr=%u\n",
+                             static_cast<unsigned long long>(snap.emulatorInstructions),
+                             static_cast<unsigned long long>(snap.emulatorInstructions - lastInsn),
+                             static_cast<unsigned long long>(snap.emulatorCycles),
+                             static_cast<unsigned long long>(snap.emulatorCycles - lastCyc),
+                             snap.emulatorThreads);
+                lastInsn = snap.emulatorInstructions;
+                lastCyc = snap.emulatorCycles;
+            }
+            catch (...)
+            {
+            }
+        }
+    }
 }
 
 bool EeScheduler::isExecutingGuest() const noexcept
@@ -1235,6 +1369,12 @@ int EeScheduler::addIrqHandler(bool dmac,
                                   sp,
                                   true,
                                   append ? ++tail : --head});
+    if (irqTraceEnabled())
+    {
+        std::cerr << "[irq:add] " << (dmac ? "dmac" : "intc")
+                  << " cause=" << cause << " handler=0x" << std::hex << handler
+                  << " arg=0x" << argument << " id=" << std::dec << id << std::endl;
+    }
     return id;
 }
 
@@ -1276,6 +1416,12 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
         {
             mask &= ~(1u << cause);
         }
+        if (irqTraceEnabled())
+        {
+            std::cerr << "[irq:cause] " << (dmac ? "dmac" : "intc")
+                      << " cause=" << cause << " " << (enabled ? "enabled" : "disabled")
+                      << std::endl;
+        }
     }
     return KE_OK;
 }
@@ -1284,20 +1430,37 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
 {
     assertExecutor();
     const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+    const bool irqTrace = irqTraceEnabled();
     if (cause < 32u && (mask & (1u << cause)) == 0u)
     {
+        if (irqTrace)
+        {
+            std::cerr << "[irq:dispatch] " << (dmac ? "dmac" : "intc")
+                      << " cause=" << cause << " masked-out" << std::endl;
+        }
         return;
     }
     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
     std::vector<EeIrqHandler> matching;
+    uint32_t registeredForCause = 0u;
     for (const auto &[id, handler] : handlers)
     {
         (void)id;
+        if (handler.cause == cause)
+        {
+            ++registeredForCause;
+        }
         if (handler.enabled && handler.cause == cause && handler.handler != 0u &&
             m_runtime.hasFunction(handler.handler))
         {
             matching.push_back(handler);
         }
+    }
+    if (irqTrace)
+    {
+        std::cerr << "[irq:dispatch] " << (dmac ? "dmac" : "intc")
+                  << " cause=" << cause << " registered=" << registeredForCause
+                  << " matched=" << matching.size() << std::endl;
     }
     std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
               { return left.order < right.order; });
@@ -2153,6 +2316,144 @@ void EeScheduler::publishDebugContext(const R5900Context &context)
     m_runtime.m_debugRa.store(getRegU32(&context, 31), std::memory_order_relaxed);
     m_runtime.m_debugSp.store(getRegU32(&context, 29), std::memory_order_relaxed);
     m_runtime.m_debugGp.store(getRegU32(&context, 28), std::memory_order_relaxed);
+
+    if (m_rdram == nullptr)
+    {
+        return;
+    }
+
+    auto readGuestWord = [this](uint32_t address, bool &ok) -> uint32_t
+    {
+        const uint32_t physical = address & 0x1FFFFFFFu;
+        if (physical > PS2_RAM_SIZE - sizeof(uint32_t))
+        {
+            ok = false;
+            return 0u;
+        }
+        uint32_t value = 0u;
+        std::memcpy(&value, m_rdram + physical, sizeof(value));
+        return value;
+    };
+
+    // PS2X_WATCH_SENTINEL: log the first change of the float sentinel at
+    // 0x47EF78. sub_0019F730 scans 12-byte records until one equals this value;
+    // if it is never written the scan can never terminate.
+    static const bool sentinelWatch = std::getenv("PS2X_WATCH_SENTINEL") != nullptr;
+    if (sentinelWatch)
+    {
+        static bool initialized = false;
+        static uint32_t lastValue = 0u;
+        static uint32_t changeCount = 0u;
+        bool ok = true;
+        const uint32_t value = readGuestWord(0x47EF78u, ok);
+        float asFloat = 0.0f;
+        std::memcpy(&asFloat, &value, sizeof(asFloat));
+        if (!initialized)
+        {
+            initialized = true;
+            lastValue = value;
+            std::cerr << "[sentinel] first pc=0x" << std::hex << context.pc
+                      << " value=0x" << value << std::dec
+                      << " float=" << asFloat << std::endl;
+        }
+        else if (value != lastValue)
+        {
+            ++changeCount;
+            if (changeCount <= 16u || (changeCount % 1000u) == 0u)
+            {
+                std::cerr << "[sentinel] change#" << changeCount
+                          << " pc=0x" << std::hex << context.pc
+                          << " ra=0x" << getRegU32(&context, 31)
+                          << " old=0x" << lastValue
+                          << " new=0x" << value << std::dec
+                          << " float=" << asFloat << std::endl;
+            }
+            lastValue = value;
+        }
+    }
+
+    // PS2X_WATCH_19F740: the track-load path spins in sub_0019F730, which scans
+    // 12-byte records for the float sentinel stored at 0x47EF78. Report the live
+    // sentinel, the manager array head, and (once) the adjacent manager slot
+    // table at 0x47EF90 so a stuck scan can be distinguished from slow I/O.
+    if (context.pc == 0x19F740u)
+    {
+        static const bool watchEnabled = std::getenv("PS2X_WATCH_19F740") != nullptr;
+        static std::atomic<uint32_t> watchCalls{0u};
+        if (watchEnabled)
+        {
+            const uint32_t callIndex = watchCalls.fetch_add(1u, std::memory_order_relaxed);
+            if (callIndex < 6u || (callIndex % 1000000u) == 0u)
+            {
+                const uint32_t scanPtr = getRegU32(&context, 4);
+                const uint32_t scanIndex = getRegU32(&context, 2);
+                const uint32_t scanBase = scanPtr - scanIndex * 12u;
+                bool ok = true;
+                const uint32_t sentinelBits = readGuestWord(0x47EF78u, ok);
+                float sentinelValue = 0.0f;
+                std::memcpy(&sentinelValue, &sentinelBits, sizeof(sentinelValue));
+
+                auto formatRecords = [&](uint32_t start, uint32_t count) -> std::string
+                {
+                    std::string text;
+                    char item[32] = {};
+                    for (uint32_t index = 0u; index < count; ++index)
+                    {
+                        const uint32_t words[3] = {
+                            readGuestWord(start + index * 12u + 0u, ok),
+                            readGuestWord(start + index * 12u + 4u, ok),
+                            readGuestWord(start + index * 12u + 8u, ok)};
+                        std::snprintf(item, sizeof(item), "%s[%08x %08x %08x]",
+                                      index == 0u ? "" : " ", words[0], words[1], words[2]);
+                        text += item;
+                    }
+                    return text;
+                };
+
+                const uint32_t headerWords[6] = {
+                    readGuestWord(0x47EF78u, ok), readGuestWord(0x47EF7Cu, ok),
+                    readGuestWord(0x47EF80u, ok), readGuestWord(0x47EF84u, ok),
+                    readGuestWord(0x47EF88u, ok), readGuestWord(0x47EF8Cu, ok)};
+
+                std::cerr << "[watch:19f740] calls=" << callIndex
+                          << " scanPtr=0x" << std::hex << scanPtr
+                          << " index=" << std::dec << scanIndex
+                          << " base=0x" << std::hex << scanBase
+                          << " sentinel=0x" << sentinelBits << std::dec
+                          << " sentinelValue=" << sentinelValue
+                          << " ok=" << (ok ? 1 : 0) << '\n'
+                          << "  baseRecords=" << formatRecords(scanBase, 4u) << '\n'
+                          << "  scanRecords=" << formatRecords(scanPtr, 3u) << '\n'
+                          << "  header=" << std::hex
+                          << headerWords[0] << ' ' << headerWords[1] << ' '
+                          << headerWords[2] << ' ' << headerWords[3] << ' '
+                          << headerWords[4] << ' ' << headerWords[5] << std::dec
+                          << std::endl;
+
+                if (callIndex == 0u)
+                {
+                    // 194 manager slots starting at 0x47EF90. Find which slot
+                    // currently holds the array head being scanned.
+                    std::string slots;
+                    char slotText[16] = {};
+                    int32_t owningSlot = -1;
+                    for (uint32_t slot = 0u; slot < 194u; ++slot)
+                    {
+                        const uint32_t slotValue = readGuestWord(0x47EF90u + slot * 4u, ok);
+                        if (slotValue == scanBase && owningSlot < 0)
+                        {
+                            owningSlot = static_cast<int32_t>(slot);
+                        }
+                        std::snprintf(slotText, sizeof(slotText), "%s%08x",
+                                      (slot % 8u) == 0u ? "\n   " : " ", slotValue);
+                        slots += slotText;
+                    }
+                    std::cerr << "[watch:19f740] manager slots (0x47EF90, 194 entries),"
+                              << " owningSlot=" << owningSlot << slots << std::endl;
+                }
+            }
+        }
+    }
 }
 
 void EeScheduler::publishIdleDebugContext()

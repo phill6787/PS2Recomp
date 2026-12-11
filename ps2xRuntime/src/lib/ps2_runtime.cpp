@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2x_profile.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -30,6 +31,7 @@
 #include <thread>
 #include <unordered_map>
 #include <sstream>
+#include <iomanip>
 
 namespace ps2_stubs
 {
@@ -391,6 +393,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
 
     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
+    ps2x::profile::reportIfDue(currentTick);
     // PS2X_PERF_LOG=1 prints guest vblanks/s against host frames/s every 5 s, so a
     // scripted run's log shows where the game drops below full speed. The same line counts
     // all-black frames latched for display (a black flash a player reports is one of these)
@@ -442,7 +445,10 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
     if (needsLatch)
     {
-        rt->gs().latchHostPresentationFrame();
+        {
+            ps2x::profile::Scope presentScope(ps2x::profile::Category::Present);
+            rt->gs().latchHostPresentationFrame();
+        }
         s_lastPresentationTick = currentTick;
         s_hasLatchedInitialFrame = true;
     }
@@ -475,6 +481,33 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         s_lastHeight = outHeight;
         s_hasUploadedFrame = true;
         return;
+    }
+
+    // PS2X_FRAME_DUMP=<dir> writes a few RGBA PNGs of the latched presentation frame
+    // (every 30 vsyncs up to tick 900) so a headless run can be inspected without
+    // capturing the raylib window.
+    {
+        static const char *s_frameDumpDir = std::getenv("PS2X_FRAME_DUMP");
+        static uint64_t s_nextDumpTick = 0u;
+        static uint32_t s_dumpCount = 0u;
+        if (s_frameDumpDir && !s_scratch.empty() && width != 0u && height != 0u &&
+            currentTick >= s_nextDumpTick && s_dumpCount < 64u)
+        {
+            std::filesystem::create_directories(s_frameDumpDir);
+            Image dump{};
+            dump.data = s_scratch.data();
+            dump.width = static_cast<int>(width);
+            dump.height = static_cast<int>(height);
+            dump.mipmaps = 1;
+            dump.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+            char path[1024] = {};
+            std::snprintf(path, sizeof(path), "%s\\frame_%06llu.png", s_frameDumpDir,
+                          static_cast<unsigned long long>(currentTick));
+            ExportImage(dump, path);
+            s_nextDumpTick = currentTick + 120u;
+            ++s_dumpCount;
+            std::fprintf(stderr, "[frame:dump] %s (%ux%u)\n", path, width, height);
+        }
     }
 
     if (s_perfLog && needsLatch && !s_scratch.empty() && width != 0u && height != 0u)
@@ -528,6 +561,75 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastPreferred = usedPreferredDisplaySource;
     s_lastWidth = width;
     s_lastHeight = height;
+
+    // PS2X_VRAM_DUMP=<dir> writes the raw VRAM contents of every framebuffer
+    // base in play at the same tick as the presented frame. A picture that is
+    // already duplicated in these buffers is a guest/draw bug; one that is only
+    // duplicated in the presented PNG is a present/deinterlace bug.
+    {
+        static const char *s_vramDumpDir = std::getenv("PS2X_VRAM_DUMP");
+        static uint64_t s_nextVramTick = 0u;
+        static uint32_t s_vramDumpCount = 0u;
+        if (s_vramDumpDir && width != 0u && height != 0u &&
+            currentTick >= s_nextVramTick && s_vramDumpCount < 64u)
+        {
+            std::filesystem::create_directories(s_vramDumpDir);
+            const std::string tag = "tick" + std::to_string(static_cast<unsigned long long>(currentTick));
+
+            Image present{};
+            present.data = s_scratch.data();
+            present.width = static_cast<int>(width);
+            present.height = static_cast<int>(height);
+            present.mipmaps = 1;
+            present.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+            char presentPath[1024] = {};
+            std::snprintf(presentPath, sizeof(presentPath), "%s\\present_%s.png", s_vramDumpDir, tag.c_str());
+            ExportImage(present, presentPath);
+
+            const std::vector<GS::FramebufferDump> dumps = rt->gs().captureFramebufferDumps(width, height);
+            for (const GS::FramebufferDump &fb : dumps)
+            {
+                const size_t imageBytes = fb.rgba.size();
+                char rawPath[1024] = {};
+                std::snprintf(rawPath, sizeof(rawPath), "%s\\vram_fbp%u_%s.rgba", s_vramDumpDir, fb.fbp, tag.c_str());
+                if (FILE *fp = std::fopen(rawPath, "wb"))
+                {
+                    std::fwrite(fb.rgba.data(), 1u, imageBytes, fp);
+                    std::fclose(fp);
+                }
+                Image img{};
+                img.data = const_cast<uint8_t *>(fb.rgba.data());
+                img.width = static_cast<int>(width);
+                img.height = static_cast<int>(height);
+                img.mipmaps = 1;
+                img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+                char pngPath[1024] = {};
+                std::snprintf(pngPath, sizeof(pngPath), "%s\\vram_fbp%u_%s.png", s_vramDumpDir, fb.fbp, tag.c_str());
+                ExportImage(img, pngPath);
+
+                // Quantify a top/bottom split: compare row y with row y + height/2.
+                const uint32_t half = height / 2u;
+                const size_t rowBytes = static_cast<size_t>(width) * 4u;
+                uint64_t sameRows = 0u;
+                for (uint32_t y = 0; y < half; ++y)
+                {
+                    if (std::memcmp(fb.rgba.data() + static_cast<size_t>(y) * rowBytes,
+                                    fb.rgba.data() + static_cast<size_t>(y + half) * rowBytes,
+                                    rowBytes) == 0)
+                    {
+                        ++sameRows;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[vram:dump] %s fbp=%u fbw=%u psm=0x%x %ux%u topbottom_match=%.1f%%\n",
+                             tag.c_str(), fb.fbp, fb.fbw, fb.psm, width, height,
+                             half != 0u ? static_cast<double>(sameRows) * 100.0 / half : 0.0);
+            }
+            s_nextVramTick = currentTick + 30u;
+            ++s_vramDumpCount;
+            std::fflush(stderr);
+        }
+    }
 
     std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
     if (!s_scratch.empty() && width != 0u && height != 0u)
@@ -702,6 +804,12 @@ void PS2Runtime::resetIop()
 ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
 {
     return m_iopSubsystem->debugSnapshot();
+}
+
+std::vector<ps2x::iop::IopThreadInfo> PS2Runtime::iopThreadInfo() const
+{
+    return m_iopSubsystem ? m_iopSubsystem->threadInfo()
+                          : std::vector<ps2x::iop::IopThreadInfo>{};
 }
 
 uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
@@ -1185,6 +1293,7 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     g_ps2RecompiledFunctionTable[slot] = func;
+    m_boundStubAddresses.insert(address);
     return true;
 }
 
@@ -1197,6 +1306,11 @@ bool PS2Runtime::hasFunction(uint32_t address) const
 {
     uint32_t slot = 0u;
     return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;
+}
+
+bool PS2Runtime::isBoundStub(uint32_t address) const
+{
+    return m_boundStubAddresses.find(address) != m_boundStubAddresses.end();
 }
 
 const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
@@ -1431,6 +1545,44 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
+namespace
+{
+    // PS2X_PC_WATCH="0x2ba0b0,0x2bc6a8" logs every guest call/jump into those
+    // PCs with the caller's ra. Most recompiled calls go through
+    // dispatchGuestBranch directly, so the EeScheduler-side watch alone misses
+    // them.
+    const std::vector<uint32_t> &pcWatchList()
+    {
+        static const std::vector<uint32_t> pcs = []()
+        {
+            std::vector<uint32_t> out;
+            const char *value = std::getenv("PS2X_PC_WATCH");
+            if (value == nullptr)
+            {
+                return out;
+            }
+            const char *p = value;
+            while (*p != '\0')
+            {
+                char *end = nullptr;
+                const unsigned long v = std::strtoul(p, &end, 0);
+                if (end == p)
+                {
+                    break;
+                }
+                out.push_back(static_cast<uint32_t>(v));
+                if (*end != ',')
+                {
+                    break;
+                }
+                p = end + 1;
+            }
+            return out;
+        }();
+        return pcs;
+    }
+}
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -1440,6 +1592,25 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      const char *debugName)
 {
     ctx->pc = targetPc;
+    {
+        static uint64_t pcWatchHits = 0u;
+        for (const uint32_t watched : pcWatchList())
+        {
+            if (watched == targetPc)
+            {
+                const uint64_t hit = ++pcWatchHits;
+                if (hit <= 512u || (hit % 4096u) == 0u)
+                {
+                    std::cerr << "[pcwatch:br] target=0x" << std::hex << targetPc
+                              << " src=0x" << sourcePc
+                              << " ra=0x" << (ctx != nullptr ? getRegU32(ctx, 31) : 0u)
+                              << " kind=" << describeGuestBranchKind(kind)
+                              << std::dec << std::endl;
+                }
+                break;
+            }
+        }
+    }
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
     // Every inter-function transfer is also a deterministic EE safe point.
@@ -2504,11 +2675,91 @@ void PS2Runtime::run()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    // Loader-singleton watch addresses (EE vaddr == phys for kseg0). Kept at
+    // file scope: commas inside the PS2_IF_AGRESSIVE_LOGS macro argument would
+    // split it into multiple macro arguments.
+    static const uint32_t kLoaderWatchAddrs[] = {
+        0x4D006Cu, // s1+0x480C main state
+        0x4D0070u, // s1+0x4810 sub-machine state
+        0x4D0074u, // sub-machine +0x4
+        0x4D0078u, // sub-machine +0x8
+        0x4D0088u, // sub-machine +0x18 (file/data ptr)
+        0x4D0094u, // sub-machine +0x24 done flag
+        0x4D0098u, // sub-machine +0x28
+        0x4D009Cu, // s1+0x483C op/filename ptr
+        0x4D00A0u, // s1+0x4840
+        0x4D00B8u, // s1+0x4858
+        0x4D00BCu, // s1+0x485C
+        0x4D00C0u, // s1+0x4860
+        // Op node observed at 0x4CB8E0 in the stall dump: +0 flag, +4 state,
+        // +0x10 vtable-call result. Node addr is per-op but stable per stall.
+        0x4CB8E0u, // op+0x00
+        0x4CB8E4u, // op+0x04 state (compared to 4 in state-2 handler)
+        0x4CB8F0u, // op+0x10 result field
+        // WSCdvdMgr_c singleton @ 0x4CA7D0: thread id, sema id, field8 state
+        // flag (1=queued, 2=done, 3=error), stream-desc flag +0x24.
+        0x4CA7D0u, // mgr+0x00 worker thread id
+        0x4CA7D4u, // mgr+0x04 semaphore id
+        0x4CA7D8u, // mgr+0x08 field8 state flag
+        0x4CA7FCu, // mgr+0x2C stream flag (set by FUN_002ba0b0)
+        0x42E074u, // CDVD lib pump busy flag (DAT_0042e074)
+        0x42F240u, // CDVD lib last rpc result word
+        0x42FBE4u, // CDVD lib init-done flag
+    };
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
+            // PS2X_FPWATCH=1 + PS2X_FP_VALUE=0x2ba0b0 scans EE RAM for slots
+            // holding that function address (raw and kseg-mirrored forms) and
+            // logs every later write covering them. Scans at tick 1 and again at
+            // tick 600 in case tables are populated late.
+            static const bool fpWatchEnabled = []()
+            {
+                const char *value = std::getenv("PS2X_FPWATCH");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            if (fpWatchEnabled && (tick == 1u || tick == 600u))
+            {
+                const char *fv = std::getenv("PS2X_FP_VALUE");
+                const uint32_t target = fv != nullptr
+                                            ? static_cast<uint32_t>(std::strtoul(fv, nullptr, 0))
+                                            : 0x2ba0b0u;
+                size_t armed = 0;
+                for (uint32_t variant = 0; variant < 3; ++variant)
+                {
+                    const uint32_t pattern = target | (variant == 0u ? 0u
+                                                     : variant == 1u ? 0x80000000u
+                                                                     : 0xA0000000u);
+                    for (const uint32_t phys : m_memory.findRdramDword(pattern))
+                    {
+                        m_memory.watchRdramWrite(phys);
+                        ++armed;
+                        RUNTIME_LOG("[fpwatch] slot phys=0x" << std::hex << phys
+                                                             << " pattern=0x" << pattern << std::dec);
+                    }
+                }
+                RUNTIME_LOG("[fpwatch] scan target=0x" << std::hex << target
+                                                       << std::dec << " armed=" << armed);
+            }
+            // PS2X_LOADER_WATCH=1 arms write watches on the async loader
+            // singleton (0x4CB860) fields: main state +0x480C, op ptr +0x483C,
+            // and the byte-progress sub-machine +0x4810..+0x4838.
+            static const bool loaderWatchEnabled = []()
+            {
+                const char *value = std::getenv("PS2X_LOADER_WATCH");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            if (loaderWatchEnabled && tick == 1u)
+            {
+                for (const uint32_t addr : kLoaderWatchAddrs)
+                {
+                    m_memory.watchRdramWrite(addr);
+                }
+                RUNTIME_LOG("[fpwatch] loader watches armed=" << std::dec
+                              << (sizeof(kLoaderWatchAddrs) / sizeof(kLoaderWatchAddrs[0])));
+            }
             if ((tick % 120) == 0)
             {
                 uint64_t curDma = m_memory.dmaStartCount();
@@ -2521,6 +2772,17 @@ void PS2Runtime::run()
                 const uint32_t dbgSp = m_debugSp.load(std::memory_order_relaxed);
                 const uint32_t dbgGp = m_debugGp.load(std::memory_order_relaxed);
                 const auto eeSnapshot = m_eeScheduler->snapshot();
+                // WSCdvdMgr field8 + CDVD pump state, one line per dump.
+                RUNTIME_LOG("[cdvd:state] field8=0x" << std::hex
+                                                    << m_memory.read32(0x4CA7D8u)
+                                                    << " mgrThr=0x" << m_memory.read32(0x4CA7D0u)
+                                                    << " mgrSema=0x" << m_memory.read32(0x4CA7D4u)
+                                                    << " pumpBusy=0x" << m_memory.read32(0x42E074u)
+                                                    << " rpcRes=0x" << m_memory.read32(0x42F240u)
+                                                    << " initDone=0x" << m_memory.read32(0x42FBE4u)
+                                                    << std::dec);
+                const auto iopSnapshot = m_iopSubsystem ? m_iopSubsystem->debugSnapshot()
+                                                        : ps2x::iop::DebugSnapshot{};
 
                 RUNTIME_LOG("[run:tick] tick=" << tick
                                                << " pc=0x" << std::hex << dbgPc
@@ -2535,7 +2797,85 @@ void PS2Runtime::run()
                                                << " gif=" << curGif
                                                << " gsw=" << curGs
                                                << " vif=" << curVif
+                                               << " iopCyc=" << iopSnapshot.emulatorCycles
+                                               << " iopInsn=" << iopSnapshot.emulatorInstructions
+                                               << " iopThr=" << iopSnapshot.emulatorThreads
                                                << std::endl);
+                for (const EeThreadSnapshot &t : eeSnapshot.threads)
+                {
+                    RUNTIME_LOG("[run:tick:thread] id=" << t.id
+                                                       << " pc=0x" << std::hex << t.pc
+                                                       << " ra=0x" << t.ra
+                                                       << " entry=0x" << t.entry
+                                                       << std::dec
+                                                       << " status=" << static_cast<int>(t.status)
+                                                       << " wait=" << static_cast<int>(t.waitReason)
+                                                       << " waitId=" << t.waitId
+                                                       << " prio=" << t.currentPriority
+                                                       << std::endl);
+                }
+                for (const ps2x::iop::IopThreadInfo &t : iopThreadInfo())
+                {
+                    RUNTIME_LOG("[iop:thread] id=" << t.id
+                                                  << " state=" << t.state
+                                                  << " pc=0x" << std::hex << t.pc
+                                                  << " entry=0x" << t.entry
+                                                  << std::dec
+                                                  << " waitId=" << t.waitId
+                                                  << " prio=" << t.priority
+                                                  << std::endl);
+                }
+                static const char *memDumpSpec = std::getenv("PS2X_MEMDUMP");
+                if (memDumpSpec != nullptr && *memDumpSpec != '\0')
+                {
+                    // Format: ee:ADDR:LEN,iop:ADDR:LEN,... dumped every tick sample.
+                    char spec[512];
+                    std::strncpy(spec, memDumpSpec, sizeof(spec) - 1);
+                    spec[sizeof(spec) - 1] = '\0';
+                    for (char *tok = std::strtok(spec, ","); tok != nullptr;
+                         tok = std::strtok(nullptr, ","))
+                    {
+                        char side[8] = {};
+                        uint32_t addr = 0;
+                        uint32_t len = 0;
+                        if (std::sscanf(tok, "%7[^:]:%x:%x", side, &addr, &len) != 3 ||
+                            len == 0 || len > 256)
+                        {
+                            continue;
+                        }
+                        std::ostringstream line;
+                        line << "[memdump] " << side << " 0x" << std::hex << addr;
+                        if (std::strcmp(side, "ee") == 0)
+                        {
+                            for (uint32_t i = 0; i < len; i += 4)
+                            {
+                                line << " " << std::setw(8) << std::setfill('0')
+                                     << m_memory.read32(addr + i);
+                            }
+                        }
+                        else if (std::strcmp(side, "iop") == 0 && m_iopSubsystem)
+                        {
+                            uint8_t buf[256] = {};
+                            if (m_iopSubsystem->readMemory(addr, buf, len))
+                            {
+                                for (uint32_t i = 0; i < len; ++i)
+                                {
+                                    line << " " << std::setw(2) << std::setfill('0')
+                                         << static_cast<unsigned>(buf[i]);
+                                }
+                            }
+                            else
+                            {
+                                line << " <read failed>";
+                            }
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                        RUNTIME_LOG(line.str() << std::dec << std::endl);
+                    }
+                }
 
             }
         });

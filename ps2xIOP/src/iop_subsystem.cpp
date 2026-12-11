@@ -174,6 +174,11 @@ namespace ps2x::iop
         m_impl->emulator.runEeCycles(eeCycles);
     }
 
+    std::vector<IopThreadInfo> IopSubsystem::threadInfo() const
+    {
+        return m_impl->emulator.threadInfo();
+    }
+
     RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
     {
         for (const auto &service : m_impl->coreServices)

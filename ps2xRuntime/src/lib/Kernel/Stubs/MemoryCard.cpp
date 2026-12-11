@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "MemoryCard.h"
 
+#include <limits>
+
 namespace ps2_stubs
 {
     namespace
@@ -90,6 +92,24 @@ namespace ps2_stubs
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
         int32_t g_cvMcFileCursor = 0;
+
+        // The game polls the card every frame. Log only when the reported state changes
+        // so a real memory-card problem is not buried under thousands of identical lines.
+        struct McGetInfoLogState
+        {
+            int32_t port = std::numeric_limits<int32_t>::min();
+            int32_t type = std::numeric_limits<int32_t>::min();
+            int32_t free = std::numeric_limits<int32_t>::min();
+            int32_t format = std::numeric_limits<int32_t>::min();
+            int32_t result = std::numeric_limits<int32_t>::min();
+        };
+        McGetInfoLogState g_mcGetInfoLog;
+        struct McSyncLogState
+        {
+            int32_t cmd = std::numeric_limits<int32_t>::min();
+            int32_t result = std::numeric_limits<int32_t>::min();
+        };
+        McSyncLogState g_mcSyncLog;
 
         constexpr int32_t kCvMcSaveFileBytes = 0x838;
         constexpr int32_t kCvMcConfigFileBytes = 0x34;
@@ -869,6 +889,7 @@ namespace ps2_stubs
         int32_t format = kMcUnformatted;
         int32_t result = kMcResultNoEntry;
 
+        bool logGetInfo = false;
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             if (isValidMcPortSlot(port, slot))
@@ -881,6 +902,14 @@ namespace ps2_stubs
             }
 
             setMcCommandResultLocked(kMcCmdGetInfo, result);
+
+            McGetInfoLogState &log = g_mcGetInfoLog;
+            if (log.port != port || log.type != cardType || log.free != freeBlocks ||
+                log.format != format || log.result != result)
+            {
+                g_mcGetInfoLog = McGetInfoLogState{port, cardType, freeBlocks, format, result};
+                logGetInfo = true;
+            }
         }
 
         if (typePtr != 0u)
@@ -905,9 +934,12 @@ namespace ps2_stubs
             }
         }
 
-        RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
-                                         << " free=" << freeBlocks << " format=" << format
-                                         << " result=" << result);
+        if (logGetInfo)
+        {
+            RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
+                                             << " free=" << freeBlocks << " format=" << format
+                                             << " result=" << result);
+        }
         setReturnS32(ctx, 0);
     }
 
@@ -1197,12 +1229,20 @@ namespace ps2_stubs
         int32_t cmd = 0;
         int32_t result = 0;
         bool hadPending = false;
+        bool logSync = false;
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             hadPending = g_mcCommandPending;
             g_mcCommandPending = false;
             cmd = g_mcLastCmd;
             result = g_mcLastResult;
+
+            McSyncLogState &log = g_mcSyncLog;
+            if (hadPending && (log.cmd != cmd || log.result != result))
+            {
+                g_mcSyncLog = McSyncLogState{cmd, result};
+                logSync = true;
+            }
         }
 
         // libmc semantics: -1 means no async operation was executing; games rely
@@ -1213,7 +1253,10 @@ namespace ps2_stubs
             return;
         }
 
-        RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
+        if (logSync)
+        {
+            RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
+        }
 
         if (cmdPtr != 0u)
         {

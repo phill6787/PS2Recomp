@@ -70,6 +70,16 @@ namespace ps2_stubs
             uint32_t lastReadDataAddr = 0u;
         };
 
+        bool padLogEnabled()
+        {
+            static const bool enabled = []()
+            {
+                const char *value = std::getenv("PS2X_PAD_LOG");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            return enabled;
+        }
+
         std::mutex g_padOverrideMutex;
         std::mutex g_padStateMutex;
         bool g_padOverrideEnabled = false;
@@ -488,6 +498,17 @@ namespace ps2_stubs
                 state = kPadStateStable;
             }
         }
+        if (padLogEnabled())
+        {
+            const int port = static_cast<int>(getRegU32(ctx, 4));
+            static int lastState[kPadPortCount] = {-1, -1};
+            if (port >= 0 && port < static_cast<int>(kPadPortCount) && lastState[port] != state)
+            {
+                lastState[port] = state;
+                std::fprintf(stderr, "[padlog] scePadGetState port=%d slot=%d state=%d\n",
+                             port, static_cast<int>(getRegU32(ctx, 5)), state);
+            }
+        }
         setReturnS32(ctx, state);
     }
 
@@ -585,6 +606,10 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_padStateMutex);
             resetPadStateLocked();
         }
+        if (padLogEnabled())
+        {
+            std::fprintf(stderr, "[padlog] scePadInit\n");
+        }
         setReturnS32(ctx, 1);
     }
 
@@ -639,6 +664,12 @@ namespace ps2_stubs
             ps2TraceGuestRangeWrite(rdram, dmaAddr, 32u, "scePadPortOpen", ctx);
             std::memset(dmaStr, 0, 32);
         }
+        if (padLogEnabled())
+        {
+            std::fprintf(stderr, "[padlog] scePadPortOpen port=%d slot=%d dma=0x%08x\n",
+                         static_cast<int>(getRegU32(ctx, 4)),
+                         static_cast<int>(getRegU32(ctx, 5)), dmaAddr);
+        }
         setReturnS32(ctx, 1);
     }
 
@@ -657,6 +688,16 @@ namespace ps2_stubs
         ps2TraceGuestRangeWrite(rdram, dataAddr, 32u, "scePadRead", ctx);
         if (!readPadPortData(port, slot, runtime, data, dataAddr))
         {
+            if (padLogEnabled())
+            {
+                static int failLogCount = 0;
+                if (failLogCount < 16)
+                {
+                    std::fprintf(stderr, "[padlog] scePadRead failed port=%d slot=%d (port not open)\n",
+                                 port, slot);
+                    ++failLogCount;
+                }
+            }
             setReturnS32(ctx, 0);
             return;
         }
@@ -749,6 +790,13 @@ namespace ps2_stubs
         portState->analogMode = (getRegU32(ctx, 6) != 0u);
         portState->reqState = 0u;
         queueExecCmdStateLocked(*portState);
+        if (padLogEnabled())
+        {
+            std::fprintf(stderr, "[padlog] scePadSetMainMode port=%d slot=%d mode=%u analog=%d\n",
+                         static_cast<int>(getRegU32(ctx, 4)),
+                         static_cast<int>(getRegU32(ctx, 5)),
+                         getRegU32(ctx, 6), portState->analogMode ? 1 : 0);
+        }
         setReturnS32(ctx, 1);
     }
 

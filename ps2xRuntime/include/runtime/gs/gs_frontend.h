@@ -143,6 +143,18 @@ public:
 
     uint32_t consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes);
 
+    // PS2X_VRAM_DUMP helper: decodes every distinct framebuffer base the game is
+    // drawing/displaying right now into a tight width*height*4 RGBA image. Used
+    // to tell whether a doubled picture is already in VRAM or added by present.
+    struct FramebufferDump
+    {
+        uint32_t fbp = 0;
+        uint32_t fbw = 0;
+        uint8_t psm = 0;
+        std::vector<uint8_t> rgba;
+    };
+    std::vector<FramebufferDump> captureFramebufferDumps(uint32_t width, uint32_t height);
+
     void refreshDisplaySnapshot();
 
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);

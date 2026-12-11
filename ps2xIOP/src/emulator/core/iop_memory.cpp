@@ -1,6 +1,8 @@
 #include "iop_memory.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace ps2x::iop::detail
@@ -359,6 +361,61 @@ namespace ps2x::iop::detail
         m_dmaStarts.push_back(DmaStart{irq, delayCycles});
     }
 
+    void IopMemory::configureReadWatch(uint32_t base, uint32_t end, uint32_t maxEvents)
+    {
+        m_readWatchBase = base;
+        m_readWatchEnd = end;
+        m_readWatchMaxEvents = maxEvents;
+        // PS2X_IOP_READWATCH_ARM=1 leaves the watch disarmed until armReadWatch() is called,
+        // so the event budget covers the window right after the SIF upload instead of boot.
+        static const bool armLater = []()
+        {
+            const char *value = std::getenv("PS2X_IOP_READWATCH_ARM");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        m_readWatchEnabled = !armLater && end > base;
+        m_readWatchEvents = 0;
+        m_readWatchTotal = 0;
+    }
+
+    void IopMemory::noteReadWatch(uint32_t phys, uint32_t size) const
+    {
+        ++m_readWatchTotal;
+        // Only guest-thread reads (tag != 0) consume the event budget; HLE/import reads
+        // would otherwise flood the log before the consumer ever runs.
+        if (m_readWatchTag == 0u || m_readWatchEvents >= m_readWatchMaxEvents)
+            return;
+        ++m_readWatchEvents;
+        std::fprintf(stderr, "[iop:rdwatch] thr=%u addr=0x%x size=%u\n",
+                     m_readWatchTag, phys, size);
+    }
+
+    void IopMemory::configureWriteWatch(uint32_t base, uint32_t end, uint32_t maxEvents)
+    {
+        m_writeWatchBase = base;
+        m_writeWatchEnd = end;
+        m_writeWatchMaxEvents = maxEvents;
+        static const bool armLater = []()
+        {
+            const char *value = std::getenv("PS2X_IOP_WRITEWATCH_ARM");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        m_writeWatchEnabled = !armLater && end > base;
+        m_writeWatchEvents = 0;
+        m_writeWatchTotal = 0;
+    }
+
+    void IopMemory::noteWriteWatch(uint32_t phys, uint32_t size, uint64_t value) const
+    {
+        ++m_writeWatchTotal;
+        if (m_writeWatchTag == 0u || m_writeWatchEvents >= m_writeWatchMaxEvents)
+            return;
+        ++m_writeWatchEvents;
+        std::fprintf(stderr, "[iop:wrwatch] thr=%u addr=0x%x size=%u val=0x%llx\n",
+                     m_writeWatchTag, phys, size,
+                     static_cast<unsigned long long>(value));
+    }
+
     std::optional<IopMemory::DmaStart> IopMemory::takeDmaStart() noexcept
     {
         if (m_dmaStarts.empty())
@@ -410,6 +467,11 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::allocate(uint32_t size, uint32_t alignment, std::optional<uint32_t> fixed)
     {
+        // Games pass -1 (0xFFFFFFFF) for "the rest of IOP memory". alignUp would wrap that
+        // size to 0 and hand back a zero-length allocation, which callers then write through.
+        // Anything that cannot exist inside the heap has to fail instead.
+        if (size > 0xFFFFFFF0u)
+            return 0u;
         size = alignUp(std::max(size, 1u), 16u);
         alignment = std::max<uint32_t>(alignment, 4u);
         uint32_t address = 0u;

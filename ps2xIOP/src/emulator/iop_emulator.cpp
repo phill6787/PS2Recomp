@@ -19,6 +19,8 @@
 #include "iop_emulator_const.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <cctype>
 #include <map>
@@ -115,6 +117,20 @@ namespace ps2x::iop::detail
               imports(memory),
               loadcore(memory, imports)
         {
+            // PS2X_IOP_READWATCH="base-end" (hex) logs guest RAM reads in that range, tagged with
+            // the running thread id, to verify which IOP consumer touches a SIF upload buffer.
+            if (const char *watch = std::getenv("PS2X_IOP_READWATCH"))
+            {
+                uint32_t base = 0u, end = 0u;
+                if (std::sscanf(watch, "%x-%x", &base, &end) == 2)
+                    memory.configureReadWatch(base, end, 65536u);
+            }
+            if (const char *watch = std::getenv("PS2X_IOP_WRITEWATCH"))
+            {
+                uint32_t base = 0u, end = 0u;
+                if (std::sscanf(watch, "%x-%x", &base, &end) == 2)
+                    memory.configureWriteWatch(base, end, 65536u);
+            }
             reset();
         }
 
@@ -261,6 +277,27 @@ namespace ps2x::iop::detail
 
         ImportDisposition dispatchImport(const IopImportCall &call, CpuState &cpu)
         {
+            // PS2X_IOP_IMPTRACE=lo-hi (hex) logs imports whose stub pc is in [lo,hi) — used to
+            // watch what a specific IRX module (e.g. SDDDRVIOP at 0x64400) calls while idle.
+            static const uint32_t impLo = []()
+            {
+                const char *v = std::getenv("PS2X_IOP_IMPTRACE");
+                uint32_t lo = 0u, hi = 0u;
+                return v && std::sscanf(v, "%x-%x", &lo, &hi) == 2 ? lo : 0u;
+            }();
+            static const uint32_t impHi = []()
+            {
+                const char *v = std::getenv("PS2X_IOP_IMPTRACE");
+                uint32_t lo = 0u, hi = 0u;
+                if (v && std::sscanf(v, "%x-%x", &lo, &hi) == 2)
+                    return hi;
+                return 0u;
+            }();
+            if (impHi != 0u && cpu.pc >= impLo && cpu.pc < impHi)
+                std::fprintf(stderr, "[iop:imp] %s:%u pc=0x%x a0=0x%x a1=0x%x a2=0x%x\n",
+                             call.library.c_str(), call.ordinal, cpu.pc,
+                             cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);
+
             const uint32_t a0 = cpu.gpr[4];
             auto setV0 = [&](uint32_t value)
             {
@@ -294,6 +331,12 @@ namespace ps2x::iop::detail
             if (iequals(call.library, "thbase") || iequals(call.library, "threadman"))
             {
                 return kernel.dispatchThreadImport(call.ordinal, cpu, totalCycles)
+                           ? ImportDisposition::Handled
+                           : ImportDisposition::Missing;
+            }
+            if (iequals(call.library, "thfpool"))
+            {
+                return kernel.dispatchFixedPoolImport(call.ordinal, cpu)
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
             }
@@ -389,6 +432,16 @@ namespace ps2x::iop::detail
             }
             if (iequals(call.library, "heaplib") && heaplib.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
+
+            // The emulated USB host controller never reports a device, so the real USBD.IRX
+            // rejects driver registration. LGDEVW.IRX treats that as fatal, tears down the
+            // threads it just created and never publishes its RPC server. Pretend the LDD
+            // registration succeeded; device enumeration is handled by the runtime side.
+            if (iequals(call.library, "usbd") && (call.ordinal == 4u || call.ordinal == 5u))
+            {
+                setV0(0);
+                return ImportDisposition::Handled;
+            }
 
             const uint32_t target = imports.resolve(call.library, call.ordinal, call.version);
             if (target != 0u)
@@ -634,7 +687,11 @@ namespace ps2x::iop::detail
                         continue;
                     }
                     const uint64_t before = totalCycles;
+                    memory.setReadWatchTag(static_cast<uint32_t>(next->id));
+                    memory.setWriteWatchTag(static_cast<uint32_t>(next->id));
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    memory.setReadWatchTag(0u);
+                    memory.setWriteWatchTag(0u);
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
@@ -950,6 +1007,20 @@ namespace ps2x::iop::detail
     void IopEmulator::onSifTransfer(const SifTransfer &transfer)
     {
         m_impl->rpc.onSifTransfer(transfer);
+        // On hardware the SIF DMA engine raises an IOP INTC interrupt when an EE<->IOP
+        // transfer completes; without it the IOP-side consumer sleeps forever.
+        // IOP IRQ map (ps2sdk iop_irq_list): IOP_IRQ_DMA_SIF0=42, IOP_IRQ_DMA_SIF1=43.
+        if (transfer.phase == SifTransferPhase::AfterCopy)
+        {
+            if (transfer.kind == SifTransferKind::SetDma)
+            {
+                m_impl->memory.armReadWatch(); // capture the consumer window after EE->IOP DMA
+                m_impl->memory.armWriteWatch();
+                m_impl->memory.raiseInterrupt(42, 128); // EE->IOP
+            }
+            else if (transfer.kind == SifTransferKind::GetOtherData)
+                m_impl->memory.raiseInterrupt(43, 128); // IOP->EE
+        }
     }
 
     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)
@@ -1009,6 +1080,11 @@ namespace ps2x::iop::detail
     uint32_t IopEmulator::threadCount() const noexcept
     {
         return static_cast<uint32_t>(m_impl->kernel.threadCount());
+    }
+
+    std::vector<IopThreadInfo> IopEmulator::threadInfo() const
+    {
+        return m_impl->kernel.threadInfo();
     }
 
     uint32_t IopEmulator::rpcServerCount() const noexcept

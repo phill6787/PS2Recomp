@@ -4,6 +4,8 @@
 #include "../iop_emulator_const.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace ps2x::iop::detail
 {
@@ -28,9 +30,11 @@ namespace ps2x::iop::detail
         m_threads.clear();
         m_semaphores.clear();
         m_eventFlags.clear();
+        m_fixedPools.clear();
         m_nextThreadId = 1;
         m_nextSemaphoreId = 1;
         m_nextEventFlagId = 1;
+        m_nextFixedPoolHandle = 1;
         m_currentThread = nullptr;
         m_maybeDeadThreads = false;
     }
@@ -354,6 +358,17 @@ namespace ps2x::iop::detail
 
     bool IopKernel::dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu)
     {
+        static const bool semaTrace = []()
+        {
+            const char *value = std::getenv("PS2X_IOP_SEMA_TRACE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        const auto traceSema = [&](const char *op, int id)
+        {
+            if (semaTrace)
+                std::fprintf(stderr, "[iop:sema] %s id=%d thr=%d pc=0x%x\n",
+                             op, id, m_currentThread ? m_currentThread->id : 0, cpu.pc);
+        };
         const auto setV0 = [&](int32_t value)
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
@@ -371,6 +386,7 @@ namespace ps2x::iop::detail
             semaphore.current = static_cast<int>(m_memory.read32(descriptor + 8u));
             semaphore.maximum = std::max(1, static_cast<int>(m_memory.read32(descriptor + 12u)));
             m_semaphores.emplace(semaphore.id, semaphore);
+            traceSema("Create", semaphore.id);
             setV0(semaphore.id);
             return true;
         }
@@ -390,6 +406,7 @@ namespace ps2x::iop::detail
             if (it->second.current < it->second.maximum)
                 ++it->second.current;
             wakeOneSemaphore(id);
+            traceSema("Signal", id);
             setV0(0);
             return true;
         }
@@ -406,6 +423,7 @@ namespace ps2x::iop::detail
             if (it->second.current > 0)
             {
                 --it->second.current;
+                traceSema("Wait-ok", id);
                 setV0(0);
             }
             else if (ordinal == 9)
@@ -414,6 +432,7 @@ namespace ps2x::iop::detail
             {
                 m_currentThread->state = IopThreadState::Semaphore;
                 m_currentThread->waitId = id;
+                traceSema("Wait-block", id);
                 cpu.yielded = true;
                 setV0(0);
             }
@@ -686,6 +705,120 @@ namespace ps2x::iop::detail
         }
     }
 
+    bool IopKernel::dispatchFixedPoolImport(uint16_t ordinal, IopCpuState &cpu)
+    {
+        const auto setV0 = [&](int32_t value)
+        {
+            cpu.gpr[2] = static_cast<uint32_t>(value);
+        };
+
+        const auto findPool = [&](uint32_t handle) -> FixedPool *
+        {
+            const auto it = m_fixedPools.find(handle);
+            return it == m_fixedPools.end() ? nullptr : &it->second;
+        };
+
+        switch (ordinal)
+        {
+        case 4: // sceThfPoolCreate
+        {
+            const uint32_t descriptor = cpu.gpr[4];
+            const uint32_t blockSize = m_memory.read32(descriptor + 8u);
+            const uint32_t blockCount = m_memory.read32(descriptor + 12u);
+            if (blockSize == 0u || blockCount == 0u)
+            {
+                setV0(-427);
+                return true;
+            }
+
+            const uint32_t alignedSize = (blockSize + 3u) & ~3u;
+            const uint64_t total = static_cast<uint64_t>(alignedSize) * blockCount;
+            if (total == 0u || total > IopMemory::RamSize)
+            {
+                setV0(-427);
+                return true;
+            }
+
+            const uint32_t base = m_memory.allocate(static_cast<uint32_t>(total), 16u);
+            if (base == 0u)
+            {
+                setV0(-400);
+                return true;
+            }
+
+            FixedPool pool;
+            pool.base = base;
+            pool.blockSize = alignedSize;
+            pool.blockCount = blockCount;
+            pool.freeBlocks.reserve(blockCount);
+            for (uint32_t i = 0u; i < blockCount; ++i)
+                pool.freeBlocks.push_back(base + i * alignedSize);
+
+            // Real thfpool handles encode the resource block and index with bit 0 set.
+            // Only this emulation uses the value, so keep the same shape.
+            const uint32_t handle = (m_nextFixedPoolHandle++ << 5u) | 1u;
+            m_fixedPools.emplace(handle, std::move(pool));
+            setV0(static_cast<int32_t>(handle));
+            return true;
+        }
+        case 5: // sceThfPoolDelete
+        {
+            const uint32_t handle = cpu.gpr[4];
+            const auto it = m_fixedPools.find(handle);
+            if (it == m_fixedPools.end())
+            {
+                setV0(-412);
+                return true;
+            }
+            (void)m_memory.freeAllocation(it->second.base);
+            m_fixedPools.erase(it);
+            setV0(0);
+            return true;
+        }
+        case 7: // sceThfPoolAlloc
+        {
+            FixedPool *pool = findPool(cpu.gpr[4]);
+            if (pool == nullptr)
+            {
+                setV0(-412);
+                return true;
+            }
+            if (pool->freeBlocks.empty())
+            {
+                setV0(-400);
+                return true;
+            }
+            const uint32_t block = pool->freeBlocks.back();
+            pool->freeBlocks.pop_back();
+            setV0(static_cast<int32_t>(block));
+            return true;
+        }
+        case 9: // sceThfPoolFree
+        {
+            FixedPool *pool = findPool(cpu.gpr[4]);
+            if (pool == nullptr)
+            {
+                setV0(-412);
+                return true;
+            }
+            const uint32_t block = cpu.gpr[5];
+            const uint64_t poolSize = static_cast<uint64_t>(pool->blockSize) * pool->blockCount;
+            if (block < pool->base || block >= pool->base + poolSize ||
+                ((block - pool->base) % pool->blockSize) != 0u)
+            {
+                setV0(-426);
+                return true;
+            }
+            if (std::find(pool->freeBlocks.begin(), pool->freeBlocks.end(), block) == pool->freeBlocks.end())
+                pool->freeBlocks.push_back(block);
+            setV0(0);
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
     void IopKernel::sleepCurrent(IopCpuState &cpu)
     {
         if (m_currentThread == nullptr)
@@ -793,5 +926,23 @@ namespace ps2x::iop::detail
                 m_maybeDeadThreads = true;
             }
         }
+    }
+
+    std::vector<IopThreadInfo> IopKernel::threadInfo() const
+    {
+        std::vector<IopThreadInfo> out;
+        out.reserve(m_threads.size());
+        for (const auto &[id, thread] : m_threads)
+        {
+            IopThreadInfo info{};
+            info.id = id;
+            info.state = static_cast<uint32_t>(thread.state);
+            info.pc = thread.cpu.pc;
+            info.entry = thread.entry;
+            info.waitId = thread.waitId;
+            info.priority = thread.priority;
+            out.push_back(info);
+        }
+        return out;
     }
 }

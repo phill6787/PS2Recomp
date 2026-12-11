@@ -1,8 +1,11 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
+#include "runtime/ps2_vif1_capture.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -39,6 +42,28 @@ namespace
     inline bool isGsPrivReg(uint32_t addr)
     {
         return Ps2AddressInRange(addr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
+    }
+
+    // Snapshot of the VIF1 register file for PS2X_VIF1_DUMP. Kept here (not in the
+    // header) so guest translation units do not see the capture module.
+    ps2x_vif1_capture::Regs captureVifRegs(const VIFRegisters &regs)
+    {
+        ps2x_vif1_capture::Regs out;
+        out.base = regs.base;
+        out.ofst = regs.ofst;
+        out.tops = regs.tops;
+        out.itop = regs.itop;
+        out.top = regs.top;
+        out.itops = regs.itops;
+        out.stat = regs.stat;
+        out.mode = regs.mode;
+        out.cycle = regs.cycle;
+        out.mask = regs.mask;
+        out.code = regs.code;
+        out.num = regs.num;
+        std::memcpy(out.row, regs.row, sizeof(out.row));
+        std::memcpy(out.col, regs.col, sizeof(out.col));
+        return out;
     }
 
     inline bool isIoRegister(uint32_t addr)
@@ -945,6 +970,7 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
     }
     else if (physAddr < PS2_RAM_SIZE)
     {
+        noteRdramWriteWatch(physAddr, sizeof(uint16_t), value);
         storeScalar<uint16_t>(m_rdram, physAddr, PS2_RAM_SIZE, value, "write16 rdram", address);
     }
     else
@@ -1008,6 +1034,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
     {
         // Check if this might be code modification
         markModified(address, 4);
+        noteRdramWriteWatch(physAddr, sizeof(uint32_t), value);
 
         storeScalar<uint32_t>(m_rdram, physAddr, PS2_RAM_SIZE, value, "write32 rdram", address);
     }
@@ -1064,6 +1091,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
     else if (physAddr < PS2_RAM_SIZE)
     {
         markModified(address, 8);
+        noteRdramWriteWatch(physAddr, sizeof(uint64_t), value);
         storeScalar<uint64_t>(m_rdram, physAddr, PS2_RAM_SIZE, value, "write64 rdram", address);
     }
     else
@@ -1468,6 +1496,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             addr &= 0x7FFFFFFFu;
                         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
                         ++tagsProcessed;
+                        ps2x_vif1_capture::recordTag(id, tagQwc);
 
                         uint32_t dataAddr = 0;
                         bool hasPayload = (tagQwc > 0);
@@ -1542,6 +1571,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             // REFS reads past what the stall source has written: park on this tag until D_STADR moves.
                             tagAddr = currentTagAddr;
                             stalled = true;
+                            ps2x_vif1_capture::recordStall("REFS waits for D_STADR");
                             break;
                         }
 
@@ -2159,6 +2189,9 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
+            ps2x_vif1_capture::recordTransfer(captureVifRegs(vif1_regs),
+                                              p.chainData.data(),
+                                              static_cast<uint32_t>(p.chainData.size()));
             processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
@@ -2203,6 +2236,8 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_RAM_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
+                    ps2x_vif1_capture::recordTransfer(captureVifRegs(vif1_regs),
+                                                      m_rdram + srcPhys, chunk);
                     processVIF1Data(srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
@@ -2300,6 +2335,32 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 {
     if (!data || sizeBytes < 16)
         return;
+
+    // Native-pipeline capture: PS2X_GIF_DUMP=<dir> appends every GIF packet
+    // submitted on any path to gif_stream.bin as [u32 pathId][u32 size][payload]
+    // records — the raw GS input stream for the future OpenGL backend.
+    // OFF unless the env var is explicitly set.
+    static const char *gifDumpDir = []()
+    {
+        const char *dir = std::getenv("PS2X_GIF_DUMP");
+        return (dir && *dir) ? dir : nullptr;
+    }();
+    static FILE *gifDumpFile = []()
+    {
+        if (!gifDumpDir)
+            return static_cast<FILE *>(nullptr);
+        char path[1024];
+        std::snprintf(path, sizeof(path), "%s/gif_stream.bin", gifDumpDir);
+        return std::fopen(path, "wb");
+    }();
+    if (gifDumpFile)
+    {
+        const uint32_t pathTag = static_cast<uint32_t>(pathId);
+        const uint32_t sizeTag = sizeBytes;
+        std::fwrite(&pathTag, sizeof(pathTag), 1, gifDumpFile);
+        std::fwrite(&sizeTag, sizeof(sizeTag), 1, gifDumpFile);
+        std::fwrite(data, 1, sizeBytes, gifDumpFile);
+    }
 
     if (pathId == GifPathId::Path3)
     {
@@ -2803,6 +2864,72 @@ bool PS2Memory::isCodeAddress(uint32_t address) const
         }
     }
     return false;
+}
+
+std::vector<uint32_t> PS2Memory::findRdramDword(uint32_t value) const
+{
+    std::vector<uint32_t> out;
+    if (m_rdram == nullptr)
+    {
+        return out;
+    }
+    const uint32_t *words = reinterpret_cast<const uint32_t *>(m_rdram);
+    const size_t count = PS2_RAM_SIZE / sizeof(uint32_t);
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (words[i] == value)
+        {
+            out.push_back(static_cast<uint32_t>(i * sizeof(uint32_t)));
+        }
+    }
+    return out;
+}
+
+void PS2Memory::watchRdramWrite(uint32_t physAddress)
+{
+    if (physAddress < PS2_RAM_SIZE &&
+        std::find(m_rdramWriteWatch.begin(), m_rdramWriteWatch.end(), physAddress) == m_rdramWriteWatch.end())
+    {
+        m_rdramWriteWatch.push_back(physAddress);
+    }
+}
+
+void PS2Memory::noteRdramWriteWatch(uint32_t physAddress, uint32_t size, uint64_t valueLo) const
+{
+    if (m_rdramWriteWatch.empty() || size == 0u || m_rdram == nullptr)
+    {
+        return;
+    }
+    const uint64_t writeEnd = static_cast<uint64_t>(physAddress) + size;
+    for (const uint32_t watched : m_rdramWriteWatch)
+    {
+        if (static_cast<uint64_t>(watched) + sizeof(uint32_t) <= physAddress ||
+            static_cast<uint64_t>(watched) >= writeEnd)
+        {
+            continue;
+        }
+        // Old value still intact: this runs before the store. Compute the
+        // post-write dword by overlaying the written bytes onto the old dword.
+        const uint32_t oldVal = *reinterpret_cast<const uint32_t *>(m_rdram + watched);
+        const int64_t off = static_cast<int64_t>(watched) - physAddress;
+        uint32_t newVal = oldVal;
+        for (uint32_t j = 0; j < 4; ++j)
+        {
+            const int64_t absOff = off + static_cast<int64_t>(j);
+            if (absOff >= 0 && absOff < static_cast<int64_t>(size))
+            {
+                const uint8_t byte = static_cast<uint8_t>(valueLo >> (absOff * 8));
+                newVal = (newVal & ~(0xFFu << (j * 8))) | (static_cast<uint32_t>(byte) << (j * 8));
+            }
+        }
+        std::fprintf(stderr,
+                     "[fpwatch] #%llu write phys=0x%x size=%u val=0x%llx "
+                     "covers slot=0x%x old=0x%08x new=0x%08x\n",
+                     static_cast<unsigned long long>(m_rdramWriteWatchSeq++),
+                     physAddress, size,
+                     static_cast<unsigned long long>(valueLo), watched,
+                     oldVal, newVal);
+    }
 }
 
 void PS2Memory::markModified(uint32_t address, uint32_t size)

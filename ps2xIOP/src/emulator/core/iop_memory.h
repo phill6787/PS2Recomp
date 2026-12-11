@@ -55,11 +55,15 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint8_t read8(uint32_t address) const
         {
             const uint32_t phys = address & PhysicalMask;
+            if (m_readWatchEnabled && phys >= m_readWatchBase && phys < m_readWatchEnd)
+                noteReadWatch(phys, 1u);
             return phys < RamSize ? m_ram[phys] : read8Slow(address);
         }
         [[nodiscard]] uint16_t read16(uint32_t address) const
         {
             const uint32_t phys = address & PhysicalMask;
+            if (m_readWatchEnabled && phys >= m_readWatchBase && phys < m_readWatchEnd)
+                noteReadWatch(phys, 2u);
             if (phys + 1u < RamSize)
             {
                 uint16_t value;
@@ -71,6 +75,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t read32(uint32_t address) const
         {
             const uint32_t phys = address & PhysicalMask;
+            if (m_readWatchEnabled && phys >= m_readWatchBase && phys < m_readWatchEnd)
+                noteReadWatch(phys, 4u);
             if ((phys & 3u) == 0u && phys + 3u < RamSize)
             {
                 uint32_t value;
@@ -82,6 +88,8 @@ namespace ps2x::iop::detail
         void write8(uint32_t address, uint8_t value)
         {
             const uint32_t phys = address & PhysicalMask;
+            if (m_writeWatchEnabled && phys >= m_writeWatchBase && phys < m_writeWatchEnd)
+                noteWriteWatch(phys, 1u, value);
             if (phys < RamSize)
             {
                 m_ram[phys] = value;
@@ -93,6 +101,8 @@ namespace ps2x::iop::detail
         void write16(uint32_t address, uint16_t value)
         {
             const uint32_t phys = address & PhysicalMask;
+            if (m_writeWatchEnabled && phys >= m_writeWatchBase && phys < m_writeWatchEnd)
+                noteWriteWatch(phys, 2u, value);
             if (phys + 1u < RamSize)
             {
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
@@ -105,6 +115,8 @@ namespace ps2x::iop::detail
         void write32(uint32_t address, uint32_t value)
         {
             const uint32_t phys = address & PhysicalMask;
+            if (m_writeWatchEnabled && phys >= m_writeWatchBase && phys < m_writeWatchEnd)
+                noteWriteWatch(phys, 4u, value);
             if ((phys & 3u) == 0u && phys + 3u < RamSize)
             {
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
@@ -135,6 +147,19 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
         [[nodiscard]] bool hasDmaStart() const noexcept { return !m_dmaStarts.empty(); }
+        // Queues an IOP INTC interrupt (e.g. SIF0/SIF1 DMA completion) for dispatch on a later tick.
+        void raiseInterrupt(int irq, uint64_t delayCycles) { queueInterrupt(irq, delayCycles); }
+
+        // Debug read watch: when enabled, guest RAM reads inside [base, end) are logged with the
+        // tag set by setReadWatchTag (the running thread id). Used to verify SIF consumers wake up.
+        void configureReadWatch(uint32_t base, uint32_t end, uint32_t maxEvents);
+        void configureWriteWatch(uint32_t base, uint32_t end, uint32_t maxEvents);
+        // Arms configured-but-disarmed watches (used to start logging at the SIF upload).
+        void armReadWatch() noexcept { m_readWatchEnabled = m_readWatchEnd > m_readWatchBase; }
+        void armWriteWatch() noexcept { m_writeWatchEnabled = m_writeWatchEnd > m_writeWatchBase; }
+        void setReadWatchTag(uint32_t tag) noexcept { m_readWatchTag = tag; }
+        void setWriteWatchTag(uint32_t tag) noexcept { m_writeWatchTag = tag; }
+        [[nodiscard]] bool readWatchEnabled() const noexcept { return m_readWatchEnabled; }
         // Mixes SPU2 output in emulated time and queues the IRQs and AutoDMA completions it caused.
         void mixSpu2(uint32_t frames, std::vector<int16_t> &out);
         [[nodiscard]] uint32_t spu2FramesUntilBlock() const noexcept { return m_spu2.framesUntilBlock(); }
@@ -158,6 +183,8 @@ namespace ps2x::iop::detail
         void writeSio2(uint32_t address, uint32_t value);
         void runSio2Dma(uint32_t chcrAddress, uint32_t chcr);
         void queueInterrupt(int irq, uint64_t delayCycles);
+        void noteReadWatch(uint32_t phys, uint32_t size) const;
+        void noteWriteWatch(uint32_t phys, uint32_t size, uint64_t value) const;
 
         std::vector<uint8_t> m_ram;
         std::vector<uint8_t> m_owned;
@@ -172,5 +199,19 @@ namespace ps2x::iop::detail
         mutable IopSio2 m_sio2;
         // IRQINFO and the STD data port change state on read.
         mutable IopSpu2 m_spu2;
+        bool m_readWatchEnabled = false;
+        uint32_t m_readWatchBase = 0;
+        uint32_t m_readWatchEnd = 0;
+        uint32_t m_readWatchMaxEvents = 0;
+        uint32_t m_readWatchTag = 0;
+        mutable uint32_t m_readWatchEvents = 0;
+        mutable uint64_t m_readWatchTotal = 0;
+        bool m_writeWatchEnabled = false;
+        uint32_t m_writeWatchBase = 0;
+        uint32_t m_writeWatchEnd = 0;
+        uint32_t m_writeWatchMaxEvents = 0;
+        uint32_t m_writeWatchTag = 0;
+        mutable uint32_t m_writeWatchEvents = 0;
+        mutable uint64_t m_writeWatchTotal = 0;
     };
 }

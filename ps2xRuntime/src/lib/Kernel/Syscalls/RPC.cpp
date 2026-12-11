@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
+#include "runtime/ps2_wheel.h"
+#include <cstring>
 
 namespace ps2_syscalls
 {
@@ -146,6 +148,127 @@ namespace ps2_syscalls
                 return false;
             }
             return runtime->eeScheduler().signalSemaphore(static_cast<int>(semaId), true) >= 0;
+        }
+
+        // ------------------------------------------------------------------
+        // lgDev (Logitech wheel) RPC emulation.
+        //
+        // The game talks to LGDEVW.IRX over RPC (SID 0x046D046D). We do not
+        // emulate the IOP module itself, so answer its command set directly
+        // using host gamepad state. Command numbers and buffer offsets were
+        // taken from the game's own lgDev wrappers (sub_002E4060..) and match
+        // the LGDEVW.IRX dispatch handlers.
+        // ------------------------------------------------------------------
+        constexpr uint32_t kLgdevRpcSid = 0x046D046Du;
+
+        uint32_t readGuestU32(const uint8_t *p)
+        {
+            return static_cast<uint32_t>(p[0]) |
+                   (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) |
+                   (static_cast<uint32_t>(p[3]) << 24);
+        }
+
+        void writeGuestU32(uint8_t *p, uint32_t v)
+        {
+            p[0] = static_cast<uint8_t>(v & 0xFFu);
+            p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        }
+
+        // Returns true when the call was answered.
+        bool emulateLgdevRpc(uint8_t *rdram, uint32_t rpcNum,
+                             uint32_t sendBuf, uint32_t sendSize,
+                             uint32_t recvBuf, uint32_t recvSize)
+        {
+            if (recvBuf == 0u || recvSize < 0xD0u)
+            {
+                return false;
+            }
+            auto *recv = getMemPtr(rdram, recvBuf);
+            if (!recv)
+            {
+                return false;
+            }
+            const uint8_t *send = (sendBuf != 0u && sendSize != 0u)
+                                      ? getMemPtr(rdram, sendBuf)
+                                      : nullptr;
+
+            std::memset(recv, 0, recvSize);
+
+            switch (rpcNum)
+            {
+            case 0x0Cu: // version query
+                writeGuestU32(recv + 4, 0x010B2400u);
+                return true;
+
+            case 0x12u: // shutdown / flush
+                return true;
+
+            case 1u: // enumerate devices
+            {
+                const uint32_t index = send ? readGuestU32(send + 4) : 0u;
+                if (index >= 1u)
+                {
+                    writeGuestU32(recv, 0x80000004u);
+                    return true;
+                }
+                uint8_t *desc = recv + 0x70;
+                desc[0x00] = 0x12; // USB bLength (recognised by game)
+                desc[0x0C] = 0x02; // device type: 2 = wheel
+                return true;
+            }
+
+            case 2u: // open device
+                writeGuestU32(recv + 8, 0u); // handle 0
+                return true;
+
+            case 5u: // set mode / feature
+                return true;
+
+            case 7u: // get configuration
+                if (send)
+                {
+                    writeGuestU32(recv + 0x18, readGuestU32(send + 0x18));
+                }
+                return true;
+
+            case 6u: // read one device record
+            {
+                uint8_t *record = recv + 0x70;
+                if (!PS2ReadLgdevRecord(record))
+                {
+                    std::memset(record, 0, 24);
+                }
+                return true;
+            }
+
+            case 14u: // read up to 4 device records
+            {
+                uint32_t count = send ? readGuestU32(send + 0x5C) : 1u;
+                if (count < 1u)
+                {
+                    count = 1u;
+                }
+                if (count > 4u)
+                {
+                    count = 4u;
+                }
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint8_t *record = recv + 0x70 + i * 24u;
+                    if (!PS2ReadLgdevRecord(record))
+                    {
+                        std::memset(record, 0, 24);
+                    }
+                }
+                return true;
+            }
+
+            default:
+                return false;
+            }
         }
 
     } // namespace
@@ -343,6 +466,18 @@ namespace ps2_syscalls
     {
         std::lock_guard<std::recursive_mutex> rpcCallLock(g_sif_call_rpc_mutex);
 
+        static const bool rpcTrace = []()
+        {
+            const char *value = std::getenv("PS2X_RPC_TRACE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        if (rpcTrace)
+        {
+            std::fprintf(stderr, "[rpc:call] pc=0x%x client=0x%x rpc=%u mode=0x%x send=0x%x/0x%x\n",
+                         ctx->pc, getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6),
+                         getRegU32(ctx, 7), getRegU32(ctx, 8));
+        }
+
         const uint32_t clientPtr = getRegU32(ctx, 4);
         const uint32_t rpcNum = getRegU32(ctx, 5);
         const uint32_t mode = getRegU32(ctx, 6);
@@ -490,6 +625,10 @@ namespace ps2_syscalls
             state.busy = true;
             state.last_rpc = rpcNum;
             sid = state.sid;
+            if (rpcTrace)
+            {
+                std::fprintf(stderr, "[rpc:call]   -> sid=0x%x\n", sid);
+            }
             if (sid != 0u)
             {
                 const auto serverIt = g_rpc_servers.find(sid);
@@ -529,6 +668,23 @@ namespace ps2_syscalls
             completionSemaphore = endParameter;
         }
 
+        const bool lgdevHandled =
+            sid == kLgdevRpcSid &&
+            emulateLgdevRpc(rdram, rpcNum, sendBuf, sendSize, receiveBuffer, receiveSize);
+
+        if (lgdevHandled)
+        {
+            // Reply already written straight into the receive buffer.
+            iopResult.handled = true;
+            iopResult.resultAddress = 0u;
+            iopResult.serverDispatchPolicy = ps2x::iop::ServerDispatchPolicy::Suppress;
+            iopResult.callbackPolicy = ps2x::iop::CallbackPolicy::Suppress;
+            if ((mode & kSifRpcModeNowait) != 0u)
+            {
+                (void)signalRpcCompletionSema(runtime, completionSemaphore);
+            }
+        }
+        else
         {
             ps2x::iop::RpcRequest request{};
             request.clientAddress = clientPtr;

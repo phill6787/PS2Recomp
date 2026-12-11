@@ -242,8 +242,19 @@ namespace ps2_stubs
                 const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
                 if (!codec)
                 {
-                    std::cerr << "[MPEG] FFmpeg MPEG-2 decoder not found." << std::endl;
+                    std::cerr << "[MPEG] FFmpeg MPEG-2 decoder not found in this build." << std::endl;
                     return false;
+                }
+
+                {
+                    static std::once_flag s_decoderLog;
+                    std::call_once(s_decoderLog, [codec]()
+                                   {
+                                       std::cerr << "[MPEG] FFmpeg MPEG-2 decoder: "
+                                                 << (codec->name ? codec->name : "(null)")
+                                                 << " (" << (codec->long_name ? codec->long_name : "?")
+                                                 << ")" << std::endl;
+                                   });
                 }
 
                 m_parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
@@ -428,6 +439,35 @@ namespace ps2_stubs
                     return false;
                 }
 
+                // PS2X_MPEG_DUMP=<dir> also dumps every decoded picture straight from
+                // the decoder, independent of how many the guest actually presents.
+                {
+                    static const char *s_allDumpDir = std::getenv("PS2X_MPEG_DUMP");
+                    static uint32_t s_allDumpCount = 0u;
+                    if (s_allDumpDir && s_allDumpDir[0] != '\0' && width > 0 && height > 0 &&
+                        s_allDumpCount < 400u)
+                    {
+                        char allPath[1024] = {};
+                        ::snprintf(allPath, sizeof(allPath), "%s\\dec_%05u.ppm",
+                                   s_allDumpDir, s_allDumpCount);
+                        if (FILE *allFile = std::fopen(allPath, "wb"))
+                        {
+                            std::fprintf(allFile, "P6\n%d %d\n255\n", width, height);
+                            const size_t pixelCount =
+                                static_cast<size_t>(width) * static_cast<size_t>(height);
+                            for (size_t i = 0; i < pixelCount; ++i)
+                            {
+                                const size_t o = i * 4u;
+                                const unsigned char rgb[3] = {
+                                    decoded.rgba[o + 0u], decoded.rgba[o + 1u], decoded.rgba[o + 2u]};
+                                std::fwrite(rgb, 1u, 3u, allFile);
+                            }
+                            std::fclose(allFile);
+                            ++s_allDumpCount;
+                        }
+                    }
+                }
+
                 frames.push_back(std::move(decoded));
                 return true;
             }
@@ -483,6 +523,10 @@ namespace ps2_stubs
         constexpr uint64_t kDefaultPictureIntervalQ32 = 2ull * kPictureClockOne;
         constexpr size_t kMpegTimingScanLimit = 4096u;
         constexpr size_t kMaxDecodedPicturesAhead = 8u;
+
+        // Uncapped per-run count of pictures actually handed to the guest. The
+        // trace line is capped, so use this (logged every 30) to know real progress.
+        std::atomic<uint64_t> g_mpegPicturesServedTotal{0u};
 
         struct MpegPlaybackState
         {
@@ -2284,6 +2328,19 @@ namespace ps2_stubs
     {
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t imageAddr = getRegU32(ctx, 5);
+        static std::atomic<uint32_t> s_getPictureEntryCount{0u};
+        const uint32_t getPictureEntryIdx =
+            s_getPictureEntryCount.fetch_add(1u, std::memory_order_relaxed);
+        if (getPictureEntryIdx < 96u)
+        {
+            PS2_IF_AGRESSIVE_LOGS({
+                std::cerr << "[MPEG:GetPicture:ENTER] #" << getPictureEntryIdx
+                          << " mpeg=0x" << std::hex << mpegAddr
+                          << " image=0x" << imageAddr << std::dec
+                          << " tick=" << runtime->eeScheduler().currentVSyncTick()
+                          << std::endl;
+            });
+        }
         uint32_t width = kStubMovieWidth;
         uint32_t height = kStubMovieHeight;
         uint32_t frameCount = 0u;
@@ -2344,6 +2401,18 @@ namespace ps2_stubs
                 if (currentTickQ32 < presentationTargetQ32)
                 {
                     const uint64_t eligibleTick = (presentationTargetQ32 + kPictureClockOne - 1u) >> 32u;
+                    if (getPictureEntryIdx < 96u &&
+                        getPictureEntryIdx >= 0u)
+                    {
+                        PS2_IF_AGRESSIVE_LOGS({
+                            std::cerr << "[MPEG:GetPicture:WAITVSYNC] #" << getPictureEntryIdx
+                                      << " tick=" << currentTick
+                                      << " target=" << (presentationTargetQ32 >> 32u)
+                                      << " after=" << (eligibleTick - 1u)
+                                      << " queued=" << playback.decodedFrames.size()
+                                      << std::endl;
+                        });
+                    }
                     lock.unlock();
                     runtime->eeScheduler().waitVSync(
                         eligibleTick - 1u,
@@ -2358,6 +2427,9 @@ namespace ps2_stubs
                         });
                 }
 
+                const int64_t servedPts90k = nextFrame.pts90k;
+                const uint64_t servedTargetTick = presentationTargetQ32 >> 32u;
+                const uint64_t servedIntervalTicks = frameIntervalQ32 >> 32u;
                 frame = std::move(playback.decodedFrames.front());
                 playback.decodedFrames.pop_front();
                 playback.width = static_cast<uint32_t>(frame.width);
@@ -2366,19 +2438,62 @@ namespace ps2_stubs
                 height = playback.height;
                 frameCount = playback.picturesServed;
                 playback.picturesServed += 1u;
+                const uint64_t servedTotal = ++g_mpegPicturesServedTotal;
+                if (servedTotal == 1u || (servedTotal % 30u) == 0u)
+                {
+                    std::cerr << "[MPEG:served] total=" << servedTotal
+                              << " generation=" << g_mpeg_stub_state.cdStreamGeneration
+                              << " queued=" << playback.decodedFrames.size()
+                              << " size=" << width << "x" << height
+                              << " pts=" << servedPts90k
+                              << " tick=" << currentTick << std::endl;
+                }
                 playback.nextPictureTickQ32 = presentationTargetQ32 + frameIntervalQ32;
                 playback.presentationEndTickQ32 = playback.nextPictureTickQ32;
                 haveFrame = true;
-                if (g_mpeg_stub_state.pictureTraceCount < 32u)
+                if (g_mpeg_stub_state.pictureTraceCount < 64u)
                 {
                     PS2_IF_AGRESSIVE_LOGS({
                         std::cerr << "[MPEG:GetPicture:FRAME] mpeg=0x" << std::hex << mpegAddr
                                   << std::dec << " generation=" << g_mpeg_stub_state.cdStreamGeneration
                                   << " frame=" << frameCount
                                   << " queued=" << playback.decodedFrames.size()
-                                  << " size=" << width << "x" << height << std::endl;
+                                  << " size=" << width << "x" << height
+                                  << " pts=" << servedPts90k
+                                  << " tick=" << currentTick
+                                  << " target=" << servedTargetTick
+                                  << " interval=" << servedIntervalTicks << std::endl;
                     });
                     ++g_mpeg_stub_state.pictureTraceCount;
+                }
+                // PS2X_MPEG_DUMP=<dir> writes the first decoded frames as PPM so the
+                // host-side decode can be compared against what the GS actually shows.
+                {
+                    static const char *s_mpegDumpDir = std::getenv("PS2X_MPEG_DUMP");
+                    static uint32_t s_mpegDumpCount = 0u;
+                    if (s_mpegDumpDir && s_mpegDumpDir[0] != '\0' && frame.width > 0 &&
+                        frame.height > 0 && s_mpegDumpCount < 200u)
+                    {
+                        char dumpPath[1024] = {};
+                        ::snprintf(dumpPath, sizeof(dumpPath), "%s\\mpeg_%05u.ppm",
+                                   s_mpegDumpDir, s_mpegDumpCount);
+                        FILE *dumpFile = std::fopen(dumpPath, "wb");
+                        if (dumpFile)
+                        {
+                            std::fprintf(dumpFile, "P6\n%d %d\n255\n", frame.width, frame.height);
+                            const size_t pixelCount =
+                                static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height);
+                            for (size_t i = 0; i < pixelCount; ++i)
+                            {
+                                const size_t o = i * 4u;
+                                const unsigned char rgb[3] = {
+                                    frame.rgba[o + 0u], frame.rgba[o + 1u], frame.rgba[o + 2u]};
+                                std::fwrite(rgb, 1u, 3u, dumpFile);
+                            }
+                            std::fclose(dumpFile);
+                            ++s_mpegDumpCount;
+                        }
+                    }
                 }
             }
             else

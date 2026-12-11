@@ -1,5 +1,10 @@
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <vector>
 
 namespace
 {
@@ -432,6 +437,123 @@ namespace
         return true;
     }
 
+    // Extracted-volume member map: EnthusiaVolumeFS manifest.csv rows
+    // (index,"path",sectorOffset,sectorCount) describe members inside the
+    // D001.BIN archive. When a registered CD file is D001.BIN, reads that fall
+    // entirely inside one member are served from the extracted file on disk.
+    struct CdMemberEntry
+    {
+        uint64_t startByte = 0;
+        uint64_t endByte = 0;
+        std::filesystem::path hostPath;
+    };
+
+    std::vector<CdMemberEntry> g_cdMemberMap;
+    bool g_cdMemberMapLoaded = false;
+
+    bool parseManifestRow(const std::string &line, CdMemberEntry &entryOut)
+    {
+        // format: index,"path",sectorOffset,sectorCount
+        const std::size_t q1 = line.find('"');
+        if (q1 == std::string::npos)
+            return false;
+        const std::size_t q2 = line.find('"', q1 + 1);
+        if (q2 == std::string::npos)
+            return false;
+        const std::string rel = line.substr(q1 + 1, q2 - q1 - 1);
+        const std::string tail = line.substr(q2 + 1);
+        std::vector<std::string> fields;
+        std::stringstream ss(tail);
+        std::string field;
+        while (std::getline(ss, field, ','))
+            fields.push_back(field);
+        if (fields.size() < 2)
+            return false;
+        const uint64_t sectorOffset = std::strtoull(fields[0].c_str(), nullptr, 10);
+        const uint64_t sectorCount = std::strtoull(fields[1].c_str(), nullptr, 10);
+        if (sectorCount == 0 || rel.empty())
+            return false;
+
+        entryOut.startByte = sectorOffset * kCdSectorSize;
+        entryOut.endByte = entryOut.startByte + sectorCount * kCdSectorSize;
+        entryOut.hostPath = rel;
+        return true;
+    }
+
+    void ensureCdMemberMap()
+    {
+        if (g_cdMemberMapLoaded)
+            return;
+        g_cdMemberMapLoaded = true;
+
+        // Extracted-member serving is opt-in: the files are byte-identical
+        // sector copies of D001.BIN, so this only adds a failure mode.
+        if (!std::getenv("PS2X_CD_MEMBERS"))
+            return;
+
+        const std::filesystem::path root = getCdRootPath();
+        const std::filesystem::path candidates[] = {
+            root / "ENTHUSIA" / "output" / "manifest.csv",
+            root / "output" / "manifest.csv",
+        };
+
+        for (const auto &manifestPath : candidates)
+        {
+            std::ifstream in(manifestPath);
+            if (!in)
+                continue;
+
+            const std::filesystem::path baseDir = manifestPath.parent_path();
+            std::string line;
+            std::getline(in, line); // header
+            while (std::getline(in, line))
+            {
+                CdMemberEntry entry;
+                if (!parseManifestRow(line, entry))
+                    continue;
+                entry.hostPath = (baseDir / entry.hostPath).lexically_normal();
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(entry.hostPath, ec))
+                    g_cdMemberMap.push_back(std::move(entry));
+            }
+            if (!g_cdMemberMap.empty())
+            {
+                std::sort(g_cdMemberMap.begin(), g_cdMemberMap.end(),
+                          [](const CdMemberEntry &a, const CdMemberEntry &b)
+                          { return a.startByte < b.startByte; });
+                std::fprintf(stderr, "[cd:members] loaded %zu extracted files from %s\n",
+                             g_cdMemberMap.size(), manifestPath.string().c_str());
+                break;
+            }
+        }
+    }
+
+    // If [offset, offset+byteCount) lies entirely inside one extracted member,
+    // read from that file. Returns true on success.
+    bool readCdMemberRange(const CdFileEntry &entry, uint64_t offset, uint8_t *dst, size_t byteCount)
+    {
+        if (g_cdMemberMap.empty())
+            ensureCdMemberMap();
+        if (g_cdMemberMap.empty() || byteCount == 0)
+            return false;
+
+        const std::string leaf = toLowerAscii(entry.hostPath.filename().string());
+        if (leaf != "d001.bin")
+            return false;
+
+        const uint64_t end = offset + byteCount;
+        auto it = std::upper_bound(g_cdMemberMap.begin(), g_cdMemberMap.end(), offset,
+                                   [](uint64_t value, const CdMemberEntry &e)
+                                   { return value < e.startByte; });
+        if (it == g_cdMemberMap.begin())
+            return false;
+        --it;
+        if (offset < it->startByte || end > it->endByte)
+            return false;
+
+        return readHostRange(it->hostPath, offset - it->startByte, dst, byteCount);
+    }
+
     bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
     {
         for (const auto &[key, entry] : g_cdFilesByKey)
@@ -444,6 +566,11 @@ namespace
 
             const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
             const uint64_t offset = relativeLbn * kCdSectorSize;
+            if (readCdMemberRange(entry, offset, dst, byteCount))
+            {
+                g_lastCdError = 0;
+                return true;
+            }
             return readHostRange(entry.hostPath, offset, dst, byteCount);
         }
 

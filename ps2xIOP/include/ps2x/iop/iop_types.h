@@ -142,6 +142,16 @@ namespace ps2x::iop
         std::vector<DebugMetric> metrics;
     };
 
+    struct IopThreadInfo
+    {
+        int32_t id = 0;
+        uint32_t state = 0;
+        uint32_t pc = 0;
+        uint32_t entry = 0;
+        int32_t waitId = 0;
+        uint32_t priority = 0;
+    };
+
     struct DebugSnapshot
     {
         uint64_t emulatorCycles = 0;

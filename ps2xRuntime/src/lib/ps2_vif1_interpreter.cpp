@@ -1,5 +1,9 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_vif1_capture.h"
+#include "runtime/ps2x_profile.h"
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 enum VIFCmd : uint8_t
@@ -29,6 +33,37 @@ enum VIFCmd : uint8_t
 namespace
 {
     constexpr uint8_t kGifFmtImage = 2u;
+
+    // PS2X_VU_TRACE=1 dumps VIF1 MPG/UNPACK/MSCAL and (in the VU core) XGKICK
+    // traffic so we can see whether the buffer a kick reads was ever written.
+    // These fire many times per frame, so after a burst they fall back to 1-in-N.
+    bool vuTraceEnabled()
+    {
+        static const bool enabled = []()
+        {
+            const char *value = std::getenv("PS2X_VU_TRACE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        return enabled;
+    }
+
+    struct VuTraceCounter
+    {
+        uint64_t seen = 0u;
+    };
+
+    bool vuTraceShouldLog(VuTraceCounter &counter)
+    {
+        constexpr uint64_t kBurst = 4000u;
+        constexpr uint64_t kSample = 512u;
+        const uint64_t index = counter.seen++;
+        return index < kBurst || (index % kSample) == 0u;
+    }
+
+    VuTraceCounter g_vifMpgTrace;
+    VuTraceCounter g_vifUnpackTrace;
+    VuTraceCounter g_vifMscalTrace;
+    uint32_t g_vu1CodeHighWaterBytes = 0u;
 
     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
     {
@@ -300,37 +335,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     if (sizeBytes == 0u)
         return;
 
+    ps2x::profile::Scope vifScope(ps2x::profile::Category::Vif);
+
     uint32_t pos = 0;
+
+    // PS2X_VIF1_STAT=1 prints a [vif1stat] heartbeat every 8192 commands so we
+    // can tell whether VIF1 is still chewing packets while VU1/GIF look stalled.
+    static const bool vif1StatEnabled = []()
+    {
+        const char *value = std::getenv("PS2X_VIF1_STAT");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    static uint64_t vif1CmdCount = 0u;
 
     while (pos + 4 <= sizeBytes)
     {
-        if (m_vif1PendingPath2ImageQwc != 0u)
-        {
-            const uint32_t availableQw = (sizeBytes - pos) / 16u;
-            if (availableQw == 0u)
-            {
-                break;
-            }
-
-            const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, availableQw);
-            std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
-            const uint64_t imageTag =
-                static_cast<uint64_t>(chunkQw & 0x7FFFu) |
-                ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
-                (static_cast<uint64_t>(kGifFmtImage) << 58);
-            std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
-            std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
-            submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);
-
-            pos += chunkQw * 16u;
-            m_vif1PendingPath2ImageQwc -= chunkQw;
-            if (m_vif1PendingPath2ImageQwc == 0u)
-            {
-                m_vif1PendingPath2DirectHl = false;
-            }
-            continue;
-        }
-
+        if (vif1StatEnabled && (++vif1CmdCount % 8192u) == 0u)
+            std::fprintf(stderr, "[vif1stat] cmds=%llu pos=0x%x/0x%x\n",
+                         static_cast<unsigned long long>(vif1CmdCount), pos, sizeBytes);
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
         pos += 4;
@@ -416,6 +438,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
+            if (vuTraceEnabled() && vuTraceShouldLog(g_vifMscalTrace))
+            {
+                std::fprintf(stderr,
+                             "[VIF1 MSCAL] startPC=0x%05x belowCodeHi=%d top=0x%03x itop=0x%03x "
+                             "base=0x%03x ofst=0x%03x dbfWas=%d codeHiWater=0x%05x\n",
+                             startPC, startPC < g_vu1CodeHighWaterBytes ? 1 : 0,
+                             runTop, runItop, vif1_regs.base & 0x3FFu, vif1_regs.ofst & 0x3FFu,
+                             dbf ? 1 : 0, g_vu1CodeHighWaterBytes);
+            }
+
             if (m_vu1MscalCallback)
                 m_vu1MscalCallback(startPC, runTop, runItop);
             continue;
@@ -433,6 +465,15 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             else
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
+
+            if (vuTraceEnabled() && vuTraceShouldLog(g_vifMscalTrace))
+            {
+                std::fprintf(stderr,
+                             "[VIF1 MSCNT] top=0x%03x itop=0x%03x base=0x%03x ofst=0x%03x "
+                             "dbfWas=%d codeHiWater=0x%05x\n",
+                             runTop, runItop, vif1_regs.base & 0x3FFu, vif1_regs.ofst & 0x3FFu,
+                             dbf ? 1 : 0, g_vu1CodeHighWaterBytes);
+            }
 
             if (m_vu1MscntCallback)
                 m_vu1MscntCallback(runTop, runItop);
@@ -476,8 +517,23 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
+                    const uint32_t hiBefore = g_vu1CodeHighWaterBytes;
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                     markVU1CodeModified();
+                    if (destAddr + copyBytes > g_vu1CodeHighWaterBytes)
+                        g_vu1CodeHighWaterBytes = destAddr + copyBytes;
+                    if (vuTraceEnabled() && vuTraceShouldLog(g_vifMpgTrace))
+                    {
+                        uint32_t nz = 0u;
+                        for (uint32_t i = 0; i < copyBytes; ++i)
+                            if (data[pos + i] != 0u)
+                                ++nz;
+                        std::fprintf(stderr,
+                                     "[VIF1 MPG] dest=0x%05x bytes=%u num=%u srcNz=%u/%u "
+                                     "hiBefore=0x%05x codeHiWater=0x%05x\n",
+                                     destAddr, copyBytes, instructionCount, nz, copyBytes,
+                                     hiBefore, g_vu1CodeHighWaterBytes);
+                    }
                 }
             }
             pos += mpgBytes;
@@ -495,20 +551,51 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (qwCount > availableQw)
                 qwCount = availableQw;
 
-            if (qwCount > 0)
-            {
-                const bool directHl = (opcode == VIF_DIRECTHL);
-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
+            const bool directHl = (opcode == VIF_DIRECTHL);
+            uint32_t remainingQw = qwCount;
 
-                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
+            // A GIF IMAGE tag can outlive the DIRECT that carried it: the rest of
+            // the image arrives as opaque payload in the following DIRECTs. The
+            // payload must not be parsed as VIF commands, and the (non-streaming)
+            // GS packet parser needs those continuation qwords re-tagged.
+            if (m_vif1PendingPath2ImageQwc != 0u && remainingQw != 0u)
+            {
+                const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, remainingQw);
+                std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
+                const uint64_t imageTag =
+                    static_cast<uint64_t>(chunkQw & 0x7FFFu) |
+                    ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
+                    (static_cast<uint64_t>(kGifFmtImage) << 58);
+                std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
+                std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
+                submitGifPacket(GifPathId::Path2, imagePacket.data(),
+                                static_cast<uint32_t>(imagePacket.size()), true,
+                                m_vif1PendingPath2DirectHl);
+
+                pos += chunkQw * 16u;
+                remainingQw -= chunkQw;
+                m_vif1PendingPath2ImageQwc -= chunkQw;
+                if (m_vif1PendingPath2ImageQwc == 0u)
+                {
+                    m_vif1PendingPath2DirectHl = false;
+                }
+            }
+
+            if (remainingQw != 0u)
+            {
+                // Everything left in this DIRECT starts a fresh GIF packet.
+                submitGifPacket(GifPathId::Path2, data + pos, remainingQw * 16u, true, directHl);
+
+                const uint32_t pendingImageQw =
+                    pendingGifImageQwc(data + pos, remainingQw * 16u);
                 if (pendingImageQw != 0u)
                 {
                     m_vif1PendingPath2ImageQwc = pendingImageQw;
                     m_vif1PendingPath2DirectHl = directHl;
                 }
+                pos += remainingQw * 16u;
             }
 
-            pos += qwCount * 16;
             if (truncated)
             {
                 pos = sizeBytes;
@@ -571,6 +658,20 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
+
+            if (vuTraceEnabled() && vuTraceShouldLog(g_vifUnpackTrace))
+            {
+                std::fprintf(stderr,
+                             "[VIF1 UNPACK] imm=0x%04x vuAddr=0x%03x (byte 0x%05x) written=%u bpr=%u "
+                             "topsRel=%d tops=0x%03x base=0x%03x ofst=0x%03x "
+                             "itop=0x%03x itops=0x%03x dbf=%d codeHiWater=0x%05x\n",
+                             imm, vuAddr, vuAddr * 16u, writeVectorCount, bytesPerVector,
+                             (imm & 0x8000u) ? 1 : 0,
+                             vif1_regs.tops & 0x3FFu, vif1_regs.base & 0x3FFu,
+                             vif1_regs.ofst & 0x3FFu, vif1_regs.itop & 0x3FFu,
+                             vif1_regs.itops & 0x3FFu, (vif1_regs.stat >> 7) & 1u,
+                             g_vu1CodeHighWaterBytes);
+            }
 
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
@@ -772,12 +873,17 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             pos += totalBytes;
 
             if (pos > sizeBytes)
+            {
+                ps2x_vif1_capture::recordStall("UNPACK data truncated");
                 break;
+            }
             continue;
         }
         else
         {
+            ps2x_vif1_capture::recordUnknownOpcode(opcode);
             continue;
         }
     }
+    ps2x_vif1_capture::recordProcessed(sizeBytes, pos < sizeBytes ? sizeBytes - pos : 0u);
 }
