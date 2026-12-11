@@ -1132,26 +1132,37 @@ void VU1Interpreter::progressXgkick()
         m_xgkick.active = false;
     };
 
-    while (m_xgkick.active && m_xgkick.cycleCredit >= 2u)
+    // Phase 1: walk the GIFtag chain in VU1 data memory and confirm it reaches
+    // EOP before a single byte is committed to GIF. XGKICK sources wrap at
+    // 16 KB, so a kick may legitimately stream far more than one lap — but a
+    // kick issued against a source that does not hold a packet (stale VI,
+    // microprogram that never wrote its output) parses as an endless chain
+    // of tiny tags over vertex data. Scanning first means a bad kick drops
+    // everything instead of flushing megabytes of garbage primitives.
+    if (!m_xgkick.scanComplete)
     {
-        m_xgkick.cycleCredit -= 2u;
-
-        // XGKICK reads VU1 data memory with 10-bit qword addresses, so the source
-        // wraps around the 16 KB data memory. A single kick may therefore stream far
-        // more than one lap: the tag chain simply revisits the same bytes. Runaway
-        // chains are still bounded by kMaxBufferSize via ensurePacketCapacity; this
-        // source-byte limit additionally stops a non-terminating chain that only
-        // produces tiny tags (which would otherwise flush garbage to GIF forever).
-        if (m_xgkick.sourceBytes >= XgkickPipeline::kMaxBufferSize)
+        if (!scanXgkickChain())
         {
             failXgkick("no EOP within transfer cap", 0u, 0u, 0u, 0u, 0u);
             return;
         }
-
-        const uint32_t qwordOffset = m_xgkick.copiedBytes;
-        if (!ensurePacketCapacity(static_cast<uint64_t>(qwordOffset) + 16u))
+        m_xgkick.scanComplete = true;
+        if (!ensurePacketCapacity(m_xgkick.packetBytes))
         {
             failXgkick("packet exceeds cap", 0u, 0u, 0u, 0u, 0u);
+            return;
+        }
+    }
+
+    // Phase 2: copy the validated packet at the same cycle-paced rate as
+    // before (2 cycle-credit per 16 source bytes).
+    while (m_xgkick.active && m_xgkick.cycleCredit >= 2u)
+    {
+        m_xgkick.cycleCredit -= 2u;
+
+        if (m_xgkick.copiedBytes >= m_xgkick.packetBytes)
+        {
+            finishXgkick();
             return;
         }
 
@@ -1162,72 +1173,53 @@ void VU1Interpreter::progressXgkick()
         }
         m_xgkick.copiedBytes += 16u;
         m_xgkick.sourceBytes += 16u;
-
-        if (m_xgkick.currentTagEnd == 0u)
-        {
-            uint64_t tagLo = 0;
-            std::memcpy(&tagLo, m_xgkick.packet.data() + qwordOffset, sizeof(tagLo));
-            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
-            const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
-            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
-            if (nreg == 0u)
-                nreg = 16u;
-            ++m_xgkick.tagCount;
-
-            uint64_t tagBytes = 16u;
-            if (format == 0u)
-                tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
-            else if (format == 1u)
-                tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
-            else if (format == 2u || format == 3u) // FLG=3 ("disabled" in the GS manual) behaves exactly like IMAGE: NLOOP qwords of image data.
-                tagBytes += static_cast<uint64_t>(nloop) * 16u;
-            else
-            {
-                reportReservedInstruction(false, 0xFFFFFFF8u);
-                m_xgkick.active = false;
-                return;
-            }
-
-            const uint64_t tagEnd = static_cast<uint64_t>(qwordOffset) + tagBytes;
-            if (!ensurePacketCapacity(tagEnd))
-            {
-                failXgkick("tag exceeds cap", tagLo, nloop, format, nreg, tagBytes);
-                return;
-            }
-            m_xgkick.currentTagEnd = static_cast<uint32_t>(tagEnd);
-            m_xgkick.currentTagEop = ((tagLo >> 15) & 1u) != 0u;
-            m_xgkick.totalBytes += static_cast<uint32_t>(tagBytes);
-        }
-
-        if (m_xgkick.copiedBytes >= m_xgkick.currentTagEnd)
-        {
-            if (m_xgkick.currentTagEop)
-                finishXgkick();
-            else
-            {
-                // The next transferred qword is another GIFtag. A kick may stream far
-                // more than VU data memory holds, so hand completed tags to GIF early.
-                m_xgkick.currentTagEnd = 0u;
-                m_xgkick.currentTagEop = false;
-                if (m_xgkick.copiedBytes >= XgkickPipeline::kFlushThreshold)
-                    flushXgkickPartial();
-            }
-        }
     }
 }
 
-void VU1Interpreter::flushXgkickPartial()
+bool VU1Interpreter::scanXgkickChain()
 {
-    if (!m_xgkick.active || m_xgkick.copiedBytes == 0u)
-        return;
+    uint64_t pos = 0;
+    uint32_t tags = 0;
+    m_xgkick.totalBytes = 0;
 
-    if (m_activeMemory)
-        m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.copiedBytes);
-    else if (m_activeGs)
-        m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.copiedBytes);
+    while (pos < XgkickPipeline::kMaxBufferSize)
+    {
+        uint64_t tagLo = 0;
+        for (uint32_t i = 0; i < 8u; ++i)
+        {
+            const uint32_t src = static_cast<uint32_t>(
+                (m_xgkick.sourceAddress + pos + i) % m_activeVuDataSize);
+            tagLo |= static_cast<uint64_t>(m_activeVuData[src]) << (i * 8u);
+        }
 
-    m_xgkick.copiedBytes = 0u;
-    m_xgkick.currentTagEnd = 0u;
+        const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+        const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+        uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+        if (nreg == 0u)
+            nreg = 16u;
+
+        uint64_t tagBytes = 16u;
+        if (format == 0u)
+            tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+        else if (format == 1u)
+            tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+        else // FLG=2/3: NLOOP qwords of image data (FLG=3 behaves like IMAGE)
+            tagBytes += static_cast<uint64_t>(nloop) * 16u;
+
+        pos += tagBytes;
+        m_xgkick.totalBytes += static_cast<uint32_t>(tagBytes);
+        ++tags;
+
+        if (((tagLo >> 15) & 1u) != 0u)
+        {
+            m_xgkick.packetBytes = static_cast<uint32_t>(pos);
+            m_xgkick.tagCount = tags;
+            return true;
+        }
+    }
+
+    m_xgkick.tagCount = tags;
+    return false;
 }
 
 void VU1Interpreter::finishXgkick()

@@ -205,11 +205,11 @@ private:
         uint32_t copiedBytes = 0;
         uint32_t sourceBytes = 0;
         uint32_t tagCount = 0;
-        uint32_t currentTagEnd = 0;
+        uint32_t packetBytes = 0;
         uint32_t cycleCredit = 0;
         uint64_t issueCycle = 0;
         bool active = false;
-        bool currentTagEop = false;
+        bool scanComplete = false;
     };
 
     static constexpr uint32_t kFmacLatency = 4u;
@@ -315,7 +315,7 @@ private:
     void flushPipelines();
     void progressXgkick();
     void finishXgkick();
-    void flushXgkickPartial();
+    bool scanXgkickChain();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);
     bool pipelinesPending() const;
