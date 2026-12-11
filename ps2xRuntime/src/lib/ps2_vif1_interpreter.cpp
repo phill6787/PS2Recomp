@@ -2,6 +2,7 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vif1_capture.h"
 #include "runtime/ps2x_profile.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -119,6 +120,15 @@ namespace
 
         return 0u;
     }
+
+    void uploadMicroMemory(uint8_t *micro, uint32_t microSize, uint32_t address,
+                           const uint8_t *data, uint32_t size)
+    {
+        const uint32_t firstSize = std::min(size, microSize - address);
+        std::memcpy(micro + address, data, firstSize);
+        if (firstSize < size)
+            std::memcpy(micro, data + firstSize, size - firstSize);
+    }
 }
 
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
@@ -210,25 +220,19 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MPG)
         {
-            const uint32_t destAddr = static_cast<uint32_t>(imm & 0x1FFu) * 8u;
+            const uint32_t destAddr =
+                (static_cast<uint32_t>(imm) * 8u) & (PS2_VU0_CODE_SIZE - 1u);
             const uint32_t instructionCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
             const uint32_t mpgBytes = instructionCount * 8u;
-            uint32_t copyBytes = 0u;
-            if (m_vu0Code && destAddr < PS2_VU0_CODE_SIZE && mpgBytes > 0u)
-            {
-                copyBytes = mpgBytes;
-                if (destAddr + copyBytes > PS2_VU0_CODE_SIZE)
-                    copyBytes = PS2_VU0_CODE_SIZE - destAddr;
-                if (pos + copyBytes <= sizeBytes)
-                {
-                    std::memcpy(m_vu0Code + destAddr, data + pos, copyBytes);
-                    markVU0CodeModified();
-                }
-            }
-
-            pos += mpgBytes;
-            if (pos > sizeBytes)
+            if (sizeBytes - pos < mpgBytes)
                 break;
+
+            if (m_vu0Code)
+            {
+                uploadMicroMemory(m_vu0Code, PS2_VU0_CODE_SIZE, destAddr, data + pos, mpgBytes);
+                markVU0CodeModified();
+            }
+            pos += mpgBytes;
             continue;
         }
         else if ((opcode & 0x60u) == 0x60u)
@@ -518,39 +522,36 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MPG)
         {
-            uint32_t destAddr = (uint32_t)imm * 8u;
+            const uint32_t destAddr =
+                (static_cast<uint32_t>(imm) * 8u) & (PS2_VU1_CODE_SIZE - 1u);
             const uint32_t instructionCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
             const uint32_t mpgBytes = instructionCount * 8u;
-            if (m_vu1Code && destAddr < PS2_VU1_CODE_SIZE && mpgBytes > 0)
+            if (sizeBytes - pos < mpgBytes)
+                break;
+
+            if (m_vu1Code)
             {
-                uint32_t copyBytes = mpgBytes;
-                if (destAddr + copyBytes > PS2_VU1_CODE_SIZE)
-                    copyBytes = PS2_VU1_CODE_SIZE - destAddr;
-                if (pos + copyBytes <= sizeBytes)
+                g_vifMpgBytes.fetch_add(mpgBytes, std::memory_order_relaxed);
+                const uint32_t hiBefore = g_vu1CodeHighWaterBytes;
+                uploadMicroMemory(m_vu1Code, PS2_VU1_CODE_SIZE, destAddr, data + pos, mpgBytes);
+                markVU1CodeModified();
+                const uint32_t topBytes = std::min<uint32_t>(mpgBytes, PS2_VU1_CODE_SIZE - destAddr);
+                if (destAddr + topBytes > g_vu1CodeHighWaterBytes)
+                    g_vu1CodeHighWaterBytes = destAddr + topBytes;
+                if (vuTraceEnabled() && vuTraceShouldLog(g_vifMpgTrace))
                 {
-                    g_vifMpgBytes.fetch_add(copyBytes, std::memory_order_relaxed);
-                    const uint32_t hiBefore = g_vu1CodeHighWaterBytes;
-                    std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
-                    markVU1CodeModified();
-                    if (destAddr + copyBytes > g_vu1CodeHighWaterBytes)
-                        g_vu1CodeHighWaterBytes = destAddr + copyBytes;
-                    if (vuTraceEnabled() && vuTraceShouldLog(g_vifMpgTrace))
-                    {
-                        uint32_t nz = 0u;
-                        for (uint32_t i = 0; i < copyBytes; ++i)
-                            if (data[pos + i] != 0u)
-                                ++nz;
-                        std::fprintf(stderr,
-                                     "[VIF1 MPG] dest=0x%05x bytes=%u num=%u srcNz=%u/%u "
-                                     "hiBefore=0x%05x codeHiWater=0x%05x\n",
-                                     destAddr, copyBytes, instructionCount, nz, copyBytes,
-                                     hiBefore, g_vu1CodeHighWaterBytes);
-                    }
+                    uint32_t nz = 0u;
+                    for (uint32_t i = 0; i < mpgBytes; ++i)
+                        if (data[pos + i] != 0u)
+                            ++nz;
+                    std::fprintf(stderr,
+                                 "[VIF1 MPG] dest=0x%05x bytes=%u num=%u srcNz=%u/%u "
+                                 "hiBefore=0x%05x codeHiWater=0x%05x\n",
+                                 destAddr, mpgBytes, instructionCount, nz, mpgBytes,
+                                 hiBefore, g_vu1CodeHighWaterBytes);
                 }
             }
             pos += mpgBytes;
-            if (pos > sizeBytes)
-                break;
             continue;
         }
         else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
