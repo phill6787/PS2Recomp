@@ -87,6 +87,9 @@ namespace
     std::atomic<uint64_t> g_vuEnded{0u};
     std::atomic<uint64_t> g_vuExhausted{0u};
     std::atomic<uint64_t> g_vuOther{0u};
+    std::atomic<uint64_t> g_xgkickIssued{0u};
+    std::atomic<uint64_t> g_xgkickSubmitted{0u};
+    std::atomic<uint64_t> g_xgkickDropped{0u};
     std::atomic<uint32_t> g_vuLastExhaustPc{0u};
 
     // PS2X_VU_WATCH_PC=0x0218 traces the instruction stream (pc + raw upper/lower
@@ -102,6 +105,39 @@ namespace
             return static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
         }();
         return pc;
+    }
+
+    // PS2X_VU_WATCH_STORE=0xSTART-0xEND logs every committed VU1 data-memory
+    // store overlapping [start,end): issue PC, address, lane mask and the four
+    // stored words. Used to see what a microprogram actually writes into the
+    // XGKICK packet buffers.
+    void vuStoreWatch(uint32_t address, uint32_t issuePc, uint8_t laneMask,
+                      const uint32_t words[4])
+    {
+        static const std::pair<uint32_t, uint32_t> range = []()
+        {
+            const char *value = std::getenv("PS2X_VU_WATCH_STORE");
+            if (value == nullptr || value[0] == '\0')
+                return std::pair<uint32_t, uint32_t>{0u, 0u};
+            char *dash = std::strchr(const_cast<char *>(value), '-');
+            if (dash == nullptr)
+                return std::pair<uint32_t, uint32_t>{0u, 0u};
+            *dash = '\0';
+            const uint32_t lo = static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
+            const uint32_t hi = static_cast<uint32_t>(std::strtoul(dash + 1, nullptr, 0));
+            return std::pair<uint32_t, uint32_t>{lo, hi};
+        }();
+        if (range.second <= range.first || address >= range.second ||
+            address + 16u <= range.first)
+            return;
+        static std::atomic<uint64_t> logged{0u};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) >= 60000u)
+            return;
+        std::fprintf(stderr,
+                     "[vusw] pc=0x%04x addr=0x%04x mask=0x%02x "
+                     "w=%08x %08x %08x %08x\n",
+                     issuePc, address, static_cast<uint32_t>(laneMask),
+                     words[0], words[1], words[2], words[3]);
     }
 
     // Entry-PC histogram: distinguishes "the game legitimately runs thousands of
@@ -135,7 +171,7 @@ namespace
         std::fprintf(stderr,
                      "[vu1stat] calls=%.0f exec=%llu resume=%llu cycles=%llu "
                      "avgCycles=%.0f avgMs=%.2f execNs=%.0f%% ended=%llu exhausted=%llu other=%llu "
-                     "lastExhaustPc=0x%04x",
+                     "lastExhaustPc=0x%04x xgkick=%llu/%llu/%llu",
                      static_cast<double>(calls),
                      static_cast<unsigned long long>(execs),
                      static_cast<unsigned long long>(resumes),
@@ -143,7 +179,10 @@ namespace
                      execShare,
                      static_cast<unsigned long long>(ended),
                      static_cast<unsigned long long>(exhausted),
-                     static_cast<unsigned long long>(other), lastExhaustPc);
+                     static_cast<unsigned long long>(other), lastExhaustPc,
+                     static_cast<unsigned long long>(g_xgkickIssued.exchange(0u)),
+                     static_cast<unsigned long long>(g_xgkickSubmitted.exchange(0u)),
+                     static_cast<unsigned long long>(g_xgkickDropped.exchange(0u)));
         // Top entry PCs this window — shows whether the call volume is spread
         // across many microprograms or concentrated on a few re-issued ones.
         std::vector<std::pair<uint32_t, uint64_t>> top(g_vuEntryPcCounts.begin(),
@@ -809,6 +848,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
             store.valid = true;
             store.readyCycle = m_cycle + 1u;
             store.address = address;
+            store.issuePc = m_state.pc;
             store.laneMask = laneMask;
             std::copy(words, words + 4, store.words.begin());
             noteCommitReady(CommitStore, store.readyCycle);
@@ -986,6 +1026,8 @@ void VU1Interpreter::commitReadyPipelines()
                         oldWords[component] = store.words[component];
                 }
                 std::memcpy(m_activeVuData + store.address, oldWords, sizeof(oldWords));
+                vuStoreWatch(store.address, store.issuePc, store.laneMask,
+                             store.words.data());
             }
             store = {};
         }
@@ -1097,6 +1139,7 @@ void VU1Interpreter::progressXgkick()
                              uint32_t format, uint32_t nreg, uint64_t tagBytes)
     {
         static std::atomic<uint32_t> s_failureCount{0u};
+        g_xgkickDropped.fetch_add(1u, std::memory_order_relaxed);
         const uint32_t index = s_failureCount.fetch_add(1u, std::memory_order_relaxed);
         if (index < 4u)
         {
@@ -1228,6 +1271,7 @@ void VU1Interpreter::finishXgkick()
         return;
 
     const uint32_t size = m_xgkick.copiedBytes;
+    g_xgkickSubmitted.fetch_add(1u, std::memory_order_relaxed);
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), size);
     else if (m_activeGs)
@@ -1260,6 +1304,8 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     // Keep the packet capacity between kicks so a per-frame XGKICK does not reallocate
     // its buffer every time it is issued.
     const size_t packetCapacity = m_xgkick.packet.capacity();
+    if (m_xgkick.active)
+        g_xgkickDropped.fetch_add(1u, std::memory_order_relaxed); // superseded mid-transfer
     m_xgkick = {};
     m_xgkick.packet.reserve(packetCapacity != 0u ? packetCapacity
                                                  : XgkickPipeline::kInitialBufferSize);
@@ -1267,6 +1313,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
     m_xgkick.issueCycle = m_cycle;
+    g_xgkickIssued.fetch_add(1u, std::memory_order_relaxed);
 
     // Native-pipeline capture: PS2X_VU1_DUMP=<dir> writes the full VU1 data
     // memory snapshot for every XGKICK (vu1_NNNNNN.bin), for offline vertex
@@ -1274,11 +1321,16 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     // OFF unless the env var is explicitly set.
     static const char *dumpDir = std::getenv("PS2X_VU1_DUMP");
     static uint64_t dumpSeq = 0;
-    if (dumpDir && *dumpDir)
+    if (dumpDir && *dumpDir && (dumpSeq++ % 251u) == 0u)
     {
         char path[1024];
         std::snprintf(path, sizeof(path), "%s/vu1_%06llu.bin",
                       dumpDir, static_cast<unsigned long long>(dumpSeq++));
+        std::error_code ec;
+        std::filesystem::create_directories(dumpDir, ec);
+        std::fprintf(stderr, "[vu1dump] seq=%llu src=0x%05x qw=0x%04x file=%s\n",
+                     static_cast<unsigned long long>(dumpSeq - 1u), sourceAddress,
+                     qwordAddress, path);
         if (FILE *f = std::fopen(path, "wb"))
         {
             std::fwrite(m_activeVuData, 1, m_activeVuDataSize, f);

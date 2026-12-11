@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <algorithm>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -2349,6 +2350,8 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     {
         if (!gifDumpDir)
             return static_cast<FILE *>(nullptr);
+        std::error_code ec;
+        std::filesystem::create_directories(gifDumpDir, ec);
         char path[1024];
         std::snprintf(path, sizeof(path), "%s/gif_stream.bin", gifDumpDir);
         return std::fopen(path, "wb");

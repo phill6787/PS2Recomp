@@ -145,6 +145,7 @@ private:
     {
         uint64_t readyCycle = 0;
         uint32_t address = 0;
+        uint32_t issuePc = 0;
         std::array<uint32_t, 4> words{};
         uint8_t laneMask = 0;
         bool valid = false;

@@ -52,6 +52,11 @@ namespace
         uint64_t seen = 0u;
     };
 
+    std::atomic<uint64_t> g_vifUnpackVectors{0u};
+    std::atomic<uint64_t> g_vifMscalCalls{0u};
+    std::atomic<uint64_t> g_vifMscntCalls{0u};
+    std::atomic<uint64_t> g_vifMpgBytes{0u};
+
     bool vuTraceShouldLog(VuTraceCounter &counter)
     {
         constexpr uint64_t kBurst = 4000u;
@@ -350,9 +355,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
     while (pos + 4 <= sizeBytes)
     {
-        if (vif1StatEnabled && (++vif1CmdCount % 8192u) == 0u)
-            std::fprintf(stderr, "[vif1stat] cmds=%llu pos=0x%x/0x%x\n",
-                         static_cast<unsigned long long>(vif1CmdCount), pos, sizeBytes);
+        if (vif1StatEnabled && (++vif1CmdCount % 1024u) == 0u)
+            std::fprintf(stderr, "[vif1stat] cmds=%llu pos=0x%x/0x%x unpackVec=%llu mscal=%llu mscnt=%llu mpgB=%llu\n",
+                         static_cast<unsigned long long>(vif1CmdCount), pos, sizeBytes,
+                         static_cast<unsigned long long>(g_vifUnpackVectors.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_vifMscalCalls.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_vifMscntCalls.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_vifMpgBytes.load(std::memory_order_relaxed)));
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
         pos += 4;
@@ -448,6 +457,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                              dbf ? 1 : 0, g_vu1CodeHighWaterBytes);
             }
 
+            g_vifMscalCalls.fetch_add(1u, std::memory_order_relaxed);
             if (m_vu1MscalCallback)
                 m_vu1MscalCallback(startPC, runTop, runItop);
             continue;
@@ -475,6 +485,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                              dbf ? 1 : 0, g_vu1CodeHighWaterBytes);
             }
 
+            g_vifMscntCalls.fetch_add(1u, std::memory_order_relaxed);
             if (m_vu1MscntCallback)
                 m_vu1MscntCallback(runTop, runItop);
             continue;
@@ -517,6 +528,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
+                    g_vifMpgBytes.fetch_add(copyBytes, std::memory_order_relaxed);
                     const uint32_t hiBefore = g_vu1CodeHighWaterBytes;
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                     markVU1CodeModified();
@@ -868,6 +880,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
 
                     std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
+                    g_vifUnpackVectors.fetch_add(1u, std::memory_order_relaxed);
                 }
             }
             pos += totalBytes;
