@@ -48,14 +48,30 @@ namespace ps2x::profile
         }
     }
 
+    inline bool envFlag(const char *name)
+    {
+        const char *setting = std::getenv(name);
+        return setting != nullptr && setting[0] != '\0' && setting[0] != '0';
+    }
+
     inline bool enabled()
     {
-        static const bool value = []()
-        {
-            const char *setting = std::getenv("PS2X_PROFILE");
-            return setting != nullptr && setting[0] != '\0' && setting[0] != '0';
-        }();
+        static const bool value = envFlag("PS2X_PROFILE") || envFlag("PS2X_PROF_UI");
         return value;
+    }
+
+    // Latest one-second profile summary for the on-screen HUD (PS2X_PROF_UI).
+    // Empty until the first reportIfDue window completes.
+    inline const char *hudText()
+    {
+        static char text[384] = "";
+        return text;
+    }
+
+    inline void setHudText(const char *line)
+    {
+        char *text = const_cast<char *>(hudText());
+        std::snprintf(text, 384, "%s", line);
     }
 
     namespace detail
@@ -165,6 +181,7 @@ namespace ps2x::profile
                           static_cast<double>(hostFrames) / seconds,
                           static_cast<double>(guestTick - lastTick) / seconds);
         }
+        setHudText(line);
         std::fprintf(stderr, "%s", line);
         std::fflush(stderr);
 

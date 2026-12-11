@@ -2899,6 +2899,25 @@ void PS2Runtime::run()
             dstWidth,
             dstHeight};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        // PS2X_PROF_UI=1 draws an FPS + subsystem-time HUD (same counters as
+        // PS2X_PROFILE's console line, which this flag also enables).
+        static const bool profHud = ps2x::profile::envFlag("PS2X_PROF_UI");
+        if (profHud)
+        {
+            DrawText(TextFormat("FPS %d", GetFPS()), 8, 8, 20, WHITE);
+            const char *prof = ps2x::profile::hudText();
+            if (prof != nullptr && prof[0] != '\0')
+            {
+                // Strip the "[profile] " prefix and trailing newline for the HUD.
+                const char *body = prof;
+                if (std::strncmp(body, "[profile] ", 10) == 0)
+                    body += 10;
+                char hud[384];
+                std::snprintf(hud, sizeof(hud), "%s", body);
+                hud[std::strcspn(hud, "\r\n")] = '\0';
+                DrawText(hud, 8, 32, 16, WHITE);
+            }
+        }
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);

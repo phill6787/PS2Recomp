@@ -140,6 +140,86 @@ namespace
                      words[0], words[1], words[2], words[3]);
     }
 
+    // PS2X_VU_RF_DUMP=0xSTART-0xEND dumps the full VU1 register file (vf as raw
+    // words, vi, acc, q/p/i, r, clip/status) at every XGKICK whose packet source
+    // byte address falls inside [start,end). Used to compare register state
+    // between healthy and degenerate kicks offline.
+    uint32_t vuBits(float v)
+    {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        return u;
+    }
+
+    void vuRfDump(const VU1State &m_state, uint32_t sourceAddress, uint32_t issuePc,
+                  const uint8_t *vuData, uint32_t vuDataSize)
+    {
+        static const std::vector<std::pair<uint32_t, uint32_t>> ranges = []()
+        {
+            std::vector<std::pair<uint32_t, uint32_t>> out;
+            const char *value = std::getenv("PS2X_VU_RF_DUMP");
+            if (value == nullptr || value[0] == '\0')
+                return out;
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "%s", value);
+            for (char *tok = std::strtok(buf, ","); tok != nullptr;
+                 tok = std::strtok(nullptr, ","))
+            {
+                char *dash = std::strchr(tok, '-');
+                if (dash == nullptr)
+                    continue;
+                *dash = '\0';
+                const uint32_t lo = static_cast<uint32_t>(std::strtoul(tok, nullptr, 0));
+                const uint32_t hi = static_cast<uint32_t>(std::strtoul(dash + 1, nullptr, 0));
+                if (hi > lo)
+                    out.emplace_back(lo, hi);
+            }
+            return out;
+        }();
+        bool inRange = false;
+        for (const auto &r : ranges)
+        {
+            if (sourceAddress >= r.first && sourceAddress < r.second)
+            {
+                inRange = true;
+                break;
+            }
+        }
+        if (!inRange)
+            return;
+        static std::atomic<uint64_t> logged{0u};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) >= 20000u)
+            return;
+        std::fprintf(stderr, "[vurf] src=0x%05x pc=0x%04x r=0x%08x clip=0x%06x status=0x%03x mac=0x%04x q=%08x p=%08x i=%08x acc=",
+                     sourceAddress, issuePc, m_state.r, m_state.clip & 0xFFFFFFu,
+                     m_state.status & 0xFFFu, m_state.mac & 0xFFFFu,
+                     vuBits(m_state.q),
+                     vuBits(m_state.p),
+                     vuBits(m_state.i));
+        for (int c = 0; c < 4; ++c)
+            std::fprintf(stderr, "%08x%s", vuBits(m_state.acc[c]), c == 3 ? "" : ",");
+        std::fprintf(stderr, "\n  vi=");
+        for (int r = 0; r < 16; ++r)
+            std::fprintf(stderr, "%d,", m_state.vi[r]);
+        std::fprintf(stderr, "\n  vf=");
+        for (int r = 0; r < 32; ++r)
+        {
+            std::fprintf(stderr, "%d:", r);
+            for (int c = 0; c < 4; ++c)
+                std::fprintf(stderr, "%08x%s", vuBits(m_state.vf[r][c]), c == 3 ? "" : ",");
+            std::fprintf(stderr, " ");
+            if (r % 4 == 3)
+                std::fprintf(stderr, "\n     ");
+        }
+        std::fprintf(stderr, "\n  pkt=");
+        if (vuData != nullptr && vuDataSize != 0u)
+        {
+            for (uint32_t i = 0; i < vuDataSize; ++i)
+                std::fprintf(stderr, "%02x", vuData[i]);
+        }
+        std::fprintf(stderr, "\n");
+    }
+
     // Entry-PC histogram: distinguishes "the game legitimately runs thousands of
     // distinct microprograms" from "the same few programs are re-issued in a
     // retry/polling loop". VU1 execution is single-threaded (EE thread), so a
@@ -1272,6 +1352,8 @@ void VU1Interpreter::finishXgkick()
 
     const uint32_t size = m_xgkick.copiedBytes;
     g_xgkickSubmitted.fetch_add(1u, std::memory_order_relaxed);
+    vuRfDump(m_state, m_xgkick.sourceAddress, m_state.pc,
+             m_xgkick.packet.data(), size < 256u ? size : 256u);
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), size);
     else if (m_activeGs)
@@ -1328,13 +1410,26 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
                       dumpDir, static_cast<unsigned long long>(dumpSeq++));
         std::error_code ec;
         std::filesystem::create_directories(dumpDir, ec);
-        std::fprintf(stderr, "[vu1dump] seq=%llu src=0x%05x qw=0x%04x file=%s\n",
+        std::fprintf(stderr, "[vu1dump] seq=%llu src=0x%05x qw=0x%04x pc=0x%04x file=%s\n",
                      static_cast<unsigned long long>(dumpSeq - 1u), sourceAddress,
-                     qwordAddress, path);
+                     qwordAddress, m_state.pc, path);
         if (FILE *f = std::fopen(path, "wb"))
         {
             std::fwrite(m_activeVuData, 1, m_activeVuDataSize, f);
             std::fclose(f);
+        }
+        // Instruction memory snapshot too — lets offline analysis decode the
+        // microprogram that issued this kick.
+        if (m_activeMemory)
+        {
+            char codePath[1024];
+            std::snprintf(codePath, sizeof(codePath), "%s/vu1code_%06llu.bin",
+                          dumpDir, static_cast<unsigned long long>(dumpSeq - 1u));
+            if (FILE *cf = std::fopen(codePath, "wb"))
+            {
+                std::fwrite(m_activeMemory->getVU1Code(), 1, PS2_VU1_CODE_SIZE, cf);
+                std::fclose(cf);
+            }
         }
     }
 }
